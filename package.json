@@ -1,0 +1,25 @@
+{
+  "name": "bb-plugin-vscode-sessions",
+  "version": "0.2.0",
+  "type": "module",
+  "engines": {
+    "bb": ">=0.49.0",
+    "bbPluginSdk": ">=0.6.132"
+  },
+  "bb": {
+    "name": "VS Code Sessions",
+    "branding": {
+      "icon": "Clock"
+    },
+    "description": "Browse and continue local VS Code chats from BB.",
+    "server": "./server.ts",
+    "app": "./app.tsx"
+  },
+  "dependencies": {
+    "zod": "4.6.7"
+  },
+  "devDependencies": {
+    "@get-bb/plugin-sdk": "0.6.157",
+    "react": "19.3.1"
+  }
+}

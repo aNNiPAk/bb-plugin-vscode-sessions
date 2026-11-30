@@ -1,0 +1,448 @@
+import { useEffect, useRef, useState } from 'react';
+import { definePluginApp, useBbNavigate, useRpc } from '@get-bb/plugin-sdk/app';
+import type { contract, Session, SessionEvent } from './contract.js';
+
+const button = 'rounded-md border px-3 py-1.5 disabled:opacity-50';
+type Binding = { sessionId: string; threadId: string; cwd: string; deletedAt: unknown };
+const bindingKey = (s: { sessionId: string; cwd: string }) =>
+  JSON.stringify([s.cwd.replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase(), s.sessionId]);
+
+function HistoryText({ text }: { text: string }) {
+  const parts = [];
+  let offset = 0;
+  for (const match of text.matchAll(/\[((?:\\.|[^\]\\])*)\]\(<(file:\/\/\/[^>\r\n]+)>\)/g)) {
+    let url: URL;
+    try { url = new URL(match[2]); } catch { continue; }
+    if (url.hostname || url.search || !/^\/[A-Za-z]:\//.test(url.pathname)) continue;
+    const range = /^#L([1-9]\d*)(?:-L([1-9]\d*))?$/.exec(url.hash);
+    if (url.hash && !range) continue;
+    parts.push(text.slice(offset, match.index));
+    const href = 'vscode-insiders://file' + url.pathname + (range ? ':' + range[1] : '');
+    parts.push(<a key={match.index} href={href} className="underline">{match[1].replace(/\\([\\[\]])/g, '$1')}</a>);
+    offset = match.index + match[0].length;
+  }
+  return <>{parts}{text.slice(offset)}</>;
+}
+
+function mergeReply(events: SessionEvent[]): SessionEvent[] {
+  const result: SessionEvent[] = [];
+  for (const event of events) {
+    const previous = result.at(-1);
+    if (previous?.kind === 'agent_message_chunk' && event.kind === previous.kind) {
+      result[result.length - 1] = { ...previous, text: (previous.text ?? '') + (event.text ?? '') };
+    } else {
+      result.push(event);
+    }
+  }
+  return result;
+}
+
+function Catalog() {
+  const rpc = useRpc<typeof contract>();
+  const navigate = useBbNavigate();
+  const [sessions, setSessions] = useState<Session[]>([]);
+  const [query, setQuery] = useState('');
+  const [checked, setChecked] = useState(new Set<string>());
+  const [bindings, setBindings] = useState(new Map<string, Binding>());
+  const [bindingsReady, setBindingsReady] = useState(false);
+  const [selected, setSelected] = useState<Session>();
+  const [events, setEvents] = useState<SessionEvent[]>([]);
+  const [pendingReply, setPendingReply] = useState(false);
+  const [prompt, setPrompt] = useState('');
+  const [busy, setBusy] = useState(false);
+  const [loaded, setLoaded] = useState(false);
+  const [catalogUpdatedAt, setCatalogUpdatedAt] = useState<string>();
+  const [failedSessions, setFailedSessions] = useState(new Set<string>());
+  const [catalogProblems, setCatalogProblems] = useState<Array<{ sessionId: string; message: string }>>([]);
+  const [error, setError] = useState('');
+  const [importResult, setImportResult] = useState<{ total: number; done: number; imported: number; existing: number; skipped: number; failures: string[] }>();
+  const [autoSync, setAutoSync] = useState(false);
+  const [folders, setFolders] = useState<string[]>([]);
+  const [syncStatus, setSyncStatus] = useState<{
+    enabled: boolean; running: boolean; lastChecked: string | null; error: string | null;
+    chats: Array<{ sessionId: string; title: string; synced: number; error: string | null }>;
+  }>();
+  const polling = useRef<Promise<void> | undefined>(undefined);
+  const rpcRef = useRef(rpc);
+  rpcRef.current = rpc;
+
+  useEffect(() => {
+    let stopped = false;
+    void rpcRef.current.call('folderConfig', {}).then(result => {
+      if (!stopped) setFolders(result.folders);
+    }).catch(() => { if (!stopped) setError('Не удалось загрузить настройки папок.'); });
+    void rpcRef.current.call('syncConfig', {}).then(result => {
+      if (!stopped) setAutoSync(result.enabled);
+    }).catch(() => {
+      if (!stopped) setError('Could not load synchronization settings.');
+    });
+    const refresh = async () => {
+      try {
+        const response = await fetch('/api/v1/threads/vscode-sync-status');
+        if (response.ok) {
+          const next = await response.json();
+          if (!stopped) setSyncStatus(next);
+        }
+      } catch {
+        if (!stopped) setSyncStatus(undefined);
+      }
+    };
+    void refresh();
+    const timer = setInterval(() => void refresh(), 3000);
+    return () => { stopped = true; clearInterval(timer); };
+  }, []);
+
+  useEffect(() => {
+    if (!selected || busy) return;
+    let stopped = false;
+    const timer = setInterval(() => {
+      if (document.hidden || polling.current) return;
+      polling.current = rpcRef.current.call('history', { sessionId: selected.sessionId })
+        .then(history => {
+          if (!stopped) {
+            setEvents(history.events);
+            setPendingReply(history.pending);
+          }
+        }, () => {
+          // Keep the last coherent snapshot until the next successful read.
+        })
+        .finally(() => { polling.current = undefined; });
+    }, 2500);
+    return () => {
+      stopped = true;
+      clearInterval(timer);
+    };
+  }, [selected, busy]);
+
+  async function run(task: () => Promise<void>) {
+    setBusy(true);
+    setError('');
+    try {
+      await polling.current;
+      await task();
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : 'VS Code session request failed.');
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  useEffect(() => { void list(); }, []);
+  const list = () => run(readCatalog);
+  const open = (session: Session) => run(async () => {
+    const history = await rpc.call('history', { sessionId: session.sessionId });
+    setEvents(history.events);
+    setPendingReply(history.pending);
+    setSelected(session);
+    setPrompt('');
+  });
+  async function importOne(session: Session, reimport = false) {
+    const response = await fetch('/api/v1/threads/import-vscode-session', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ sessionId: session.sessionId, ...(reimport ? { reimport: true } : {}) }),
+    });
+    const result = await response.json().catch(() => null);
+    if (!response.ok || typeof result?.threadId !== 'string') {
+      throw new Error(result?.message ?? 'VS Code import requires the patched BB server.');
+    }
+    const threadId: string = result.threadId;
+    setBindings(previous => new Map(previous).set(bindingKey(session), {
+      cwd: session.cwd, sessionId: session.sessionId, threadId, deletedAt: null,
+    }));
+    return { threadId, created: response.status === 201 };
+  }
+  const refreshPreview = (session: Session) => run(async () => {
+    const history = await rpc.call('history', { sessionId: session.sessionId });
+    setEvents(history.events);
+    setPendingReply(history.pending);
+  });
+  const importSession = (session: Session, reimport = false) => run(async () => {
+    const result = await importOne(session, reimport);
+    navigate.toThread(result.threadId);
+  });
+  function sessionAction(session: Session, disabled = false) {
+    const binding = bindings.get(bindingKey(session));
+    if (binding && binding.deletedAt == null) {
+      return <button className={button} onClick={() => navigate.toThread(binding.threadId)}>Открыть в BB</button>;
+    }
+    return <button className={button} disabled={busy || disabled} onClick={() => void importSession(session, !!binding)}>
+      {binding ? 'Импортировать снова' : 'Импортировать'}
+    </button>;
+  }
+  async function readCatalog() {
+    const all = new Map<string, Session>();
+    const problems: Array<{ sessionId: string; message: string }> = [];
+    const seenCursors = new Set<string>();
+    let nextCursor: string | undefined;
+    do {
+      const page = await rpc.call('list', nextCursor ? { cursor: nextCursor } : {});
+      for (const session of page.sessions) all.set(session.sessionId, session);
+      problems.push(...(page.problems ?? []));
+      nextCursor = page.nextCursor ?? undefined;
+      if (nextCursor && seenCursors.has(nextCursor)) throw new Error('VS Code returned a repeated session cursor.');
+      if (nextCursor) seenCursors.add(nextCursor);
+    } while (nextCursor);
+    setSessions([...all.values()].sort((a,b) => (b.updatedAt ?? '').localeCompare(a.updatedAt ?? '')));
+    setChecked(previous => new Set([...previous].filter(id => all.has(id))));
+    setFailedSessions(previous => new Set([...previous].filter(id => all.has(id))));
+    setCatalogProblems(problems);
+    setLoaded(true);
+    setCatalogUpdatedAt(new Date().toISOString());
+    const response = await fetch('/api/v1/vscode-session-bindings');
+    if (response.ok) {
+      const rows: Binding[] = (await response.json()).bindings;
+      const next = new Map<string, Binding>();
+      for (const row of rows) {
+        if (!row.cwd || !row.sessionId) continue;
+        const key = bindingKey(row);
+        if (!next.has(key) || row.deletedAt == null) next.set(key, row);
+      }
+      setBindings(next);
+      setBindingsReady(true);
+    } else setBindingsReady(false);
+  }
+  const importGroup = (group: Session[], retryOnly = false) => run(async () => {
+    if (!bindingsReady) throw new Error('Обновите каталог после запуска BB с поддержкой привязок. Это позволит пропустить удалённые чаты.');
+    setImportResult(undefined);
+    let imported = 0;
+    let existing = 0;
+    const failures: string[] = [];
+    const eligible = group.filter(s => !s._meta?.active && bindings.get(bindingKey(s))?.deletedAt == null && (!retryOnly || failedSessions.has(s.sessionId)));
+    const skipped = group.length - eligible.length;
+    let failedIds = new Set(failedSessions);
+    setImportResult({ total: group.length, done: skipped, imported, existing, skipped, failures });
+    for (const session of eligible) {
+      try {
+        const result = await importOne(session);
+        if (result.created) imported++;
+        else existing++;
+        failedIds.delete(session.sessionId);
+      } catch (cause) {
+        failures.push((session.title || session.sessionId) + ' — ' +
+          (cause instanceof Error ? cause.message : 'Import failed'));
+        failedIds.add(session.sessionId);
+      }
+      setFailedSessions(new Set(failedIds));
+      setImportResult({ total: group.length, done: imported + existing + failures.length + skipped, imported, existing, skipped, failures: [...failures] });
+    }
+  });
+  const needle = query.trim().toLocaleLowerCase();
+  const visible = sessions.filter(s => [s.title, s.cwd].some(value => value?.toLocaleLowerCase().includes(needle)));
+
+  const withoutFolder = catalogProblems.filter(item => item.message.startsWith('This chat has no saved project folder'));
+  const otherProblems = catalogProblems.filter(item => !withoutFolder.includes(item));
+  const syncChanges = syncStatus?.chats.filter(chat => chat.synced > 0 || chat.error) ?? [];
+
+  const dialogRef = useRef<HTMLDialogElement>(null);
+  const opener = useRef<HTMLElement | null>(null);
+  useEffect(() => {
+    if (!selected) return;
+    dialogRef.current?.showModal();
+    return () => opener.current?.focus();
+  }, [selected?.sessionId]);
+  const groups: SessionEvent[][] = [];
+  for (const event of events) {
+    const last = groups.at(-1);
+    if (event.toolId && last?.[0].toolId) last.push(event);
+    else groups.push([event]);
+  }
+  const renderEvent = (event: SessionEvent, index: number) => <li key={event.id ?? index} className={event.toolId ? "py-1 text-sm" : "rounded-lg border p-3 whitespace-pre-wrap break-words"}>
+          {!event.toolId && <strong className="mb-1 block text-sm">{event.kind === 'user_message_chunk' ? 'Вы' : event.kind === 'agent_message_chunk' ? 'Ассистент' : event.kind === 'file_change' ? 'Изменения файлов' : 'Инструмент'}</strong>}
+          {event.toolId && <details>
+            <summary>{[event.title || event.toolId, event.status].filter(Boolean).join(' · ')}</summary>
+            <div>{event.text || 'Результат инструмента не сохранён.'}</div>
+          </details>}
+          {event.changes?.map(change => {
+            const lines = change.diff.split(/\r?\n/);
+            const hunk = lines.findIndex(line => line.startsWith('@@'));
+            const body = hunk < 0 ? [] : lines.slice(hunk);
+            return <details key={change.path}>
+              <summary>{change.path} ({change.kind}) · +{body.filter(line => line.startsWith('+')).length} −{body.filter(line => line.startsWith('-')).length}</summary>
+              <pre className="overflow-x-auto whitespace-pre">{change.diff}</pre>
+            </details>;
+          })}
+          {!event.toolId && event.text && <div><HistoryText text={event.text} /></div>}
+        </li>;
+  const targets = checked.size ? sessions.filter(s => checked.has(s.sessionId)) : visible;
+  const scope = checked.size ? 'выбранные' : needle ? 'найденные' : 'весь профиль';
+  return <section className="mx-auto w-full max-w-6xl space-y-4 p-4">
+    <header className="flex flex-wrap items-center justify-between gap-2">
+      <h2 className="text-lg font-semibold">Импорт чатов VS Code</h2>
+      <button className={button} disabled={busy} title={catalogUpdatedAt && new Date(catalogUpdatedAt).toLocaleString()} onClick={() => void list()}>Обновить каталог</button>
+    </header>
+    <div className="flex flex-wrap items-center gap-2">
+      <input className="min-w-0 flex-1 rounded-md border px-3 py-2" type="search" aria-label="Поиск чатов" placeholder="Поиск по названию или папке" value={query} onChange={e => setQuery(e.target.value)} />
+      {bindingsReady && sessions.length > 1 && <button className={button} disabled={busy || !targets.length} onClick={() => void importGroup(targets)}>Импортировать {scope} ({targets.length})</button>}
+    </div>
+    {loaded && !busy && !bindingsReady && <p role="status" className="text-sm text-muted-foreground">Состояние импорта неизвестно. BB не вернул список связанных чатов.</p>}
+    {importResult && <div className="space-y-2 rounded-md border p-3">
+      <p role="status">Обработано {importResult.done} из {importResult.total} · Импортировано: {importResult.imported} · Уже в BB: {importResult.existing} · Пропущено: {importResult.skipped} · Ошибок: {importResult.failures.length}</p>
+      {importResult.done < importResult.total && <progress className="w-full" aria-label="Ход импорта" value={importResult.done} max={importResult.total} />}
+      {!!importResult.failures.length && <details>
+        <summary>Причины ошибок импорта</summary>
+        <ul>{importResult.failures.map((failure, index) => <li key={index}>{failure}</li>)}</ul>
+      </details>}
+      {!!failedSessions.size && <button className={button} disabled={busy || !bindingsReady} onClick={() => void importGroup(sessions, true)}>Повторить ошибки ({failedSessions.size})</button>}
+    </div>}
+    {busy && (!importResult || importResult.done === importResult.total) && <p role="status">Выполняется запрос…</p>}
+    {error && <p role="alert">{error}</p>}
+    {!!withoutFolder.length && <details className="rounded-md border p-3">
+      <summary>Без папки проекта · {withoutFolder.length}</summary>
+      <p>У этих чатов нет сохранённого пути к папке. Для импорта в BB нужна папка проекта.</p>
+      <ul className="max-h-48 overflow-y-auto">{withoutFolder.map(item => <li key={item.sessionId}><code className="select-all break-all">{item.sessionId}</code></li>)}</ul>
+    </details>}
+    {!!otherProblems.length && <details className="rounded-md border p-3">
+      <summary>Другие проблемы каталога · {otherProblems.length}</summary>
+      <ul>{otherProblems.map(item => <li key={item.sessionId}>{item.message} · <code className="select-all break-all">{item.sessionId}</code></li>)}</ul>
+    </details>}
+    {loaded && !sessions.length && <p>No saved VS Code sessions found.</p>}
+    {loaded && !!sessions.length && !visible.length && <p>Совпадений нет.</p>}
+    <div>
+    <div className="space-y-3">
+    {[...new Set(visible.map(session => session.cwd))].map(cwd => {
+      const pathParts = cwd.replace(/[\\/]+$/, '').split(/[\\/]/);
+      const folderName = pathParts.at(-1) || cwd;
+      const parentPath = pathParts.slice(0, -1).join('\\');
+      const total = sessions.filter(s => s.cwd === cwd).length;
+      const firstImports = bindingsReady ? sessions.filter(s => s.cwd === cwd && !bindings.has(bindingKey(s))).length : undefined;
+      return <details open key={cwd} className="space-y-2">
+      <summary title={cwd} className="cursor-pointer py-2"><strong>{folderName}</strong> <span className="text-sm text-muted-foreground">· {total}{bindingsReady && firstImports ? ` · новых: ${firstImports}` : ''}</span>{parentPath && <small className="block text-muted-foreground">{parentPath}</small>}</summary>
+      
+      <div className="overflow-x-auto rounded-md border">
+        <table style={{ minWidth: 500 }} className="w-full table-fixed text-left text-sm" aria-label={'Чаты папки ' + cwd}>
+          <colgroup>
+            {bindingsReady && sessions.length > 1 && <col style={{width: 50}} />}
+            <col /><col style={{width: 106}} />
+            {bindingsReady && <col style={{width: 110}} />}
+            <col style={{width: 160}} />
+          </colgroup>
+          <thead className="bg-muted text-muted-foreground">
+            <tr>{[...(bindingsReady && sessions.length > 1 ? ['Выбор'] : []), 'Чат', 'Обновлён', ...(bindingsReady ? ['Состояние'] : []), 'Действие'].map(label =>
+              <th key={label} scope="col" className="px-3 py-2 font-medium">{label}</th>)}</tr>
+          </thead>
+          <tbody>{visible.filter(session => session.cwd === cwd).map(session => {
+            const binding = bindings.get(bindingKey(session));
+            const status = session._meta?.active ? 'Ответ сохраняется' : failedSessions.has(session.sessionId)
+              ? 'Ошибка импорта' : !bindingsReady ? 'Нет данных' : !binding ? 'Новый' : binding.deletedAt == null ? 'Уже в BB' : 'Удалён из BB';
+            return <tr key={session.sessionId} className={selected?.sessionId === session.sessionId ? 'border-t bg-muted' : 'border-t hover:bg-muted/50'}>
+              {bindingsReady && sessions.length > 1 && <td className="px-3 py-2"><input type="checkbox" aria-label={'Выбрать ' + (session.title || session.sessionId)} checked={checked.has(session.sessionId)} onChange={e => {
+          const enabled = e.target.checked;
+          setChecked(previous => {
+            const next = new Set(previous);
+            if (enabled) next.add(session.sessionId); else next.delete(session.sessionId);
+            return next;
+          });
+        }} /></td>}
+              <th scope="row" className="px-3 py-2 font-medium">
+                <button title={session.title} style={{display: '-webkit-box', WebkitLineClamp: 2, WebkitBoxOrient: 'vertical', overflow: 'hidden', overflowWrap: 'anywhere'}} className="text-left hover:underline" disabled={busy} aria-pressed={selected?.sessionId === session.sessionId} onClick={e => { opener.current = e.currentTarget; void open(session); }}>{session.title || 'Без названия'}</button>
+                {session._meta?.archived && <small className="block text-muted-foreground">Архив</small>}
+              </th>
+              <td className="px-3 py-2 text-muted-foreground">{session.updatedAt ? <time dateTime={session.updatedAt}>{new Date(session.updatedAt).toLocaleDateString()}</time> : '—'}</td>
+              {bindingsReady && <td className="px-3 py-2">{status}</td>}
+              <td className="px-3 py-2">{session._meta?.active ? 'Ответ сохраняется' : sessionAction(session)}</td>
+            </tr>;
+          })}</tbody>
+        </table>
+      </div>
+      {bindingsReady && <details><summary>Действия с папкой</summary>
+      <button className={button} disabled={busy || !bindingsReady} title={`Импортировать ${sessions.filter(s => s.cwd === cwd).length} чатов из ${cwd}`} onClick={() => void importGroup(sessions.filter(s => s.cwd === cwd))}>Импортировать папку ({total})</button>
+      <label className="flex items-center gap-2">
+        <input type="checkbox" disabled={busy || !bindingsReady}
+          checked={folders.includes(cwd.replace(/\//g, '\\').replace(/\\+$/, '').toLowerCase())}
+          onChange={event => {
+            const enabled = event.target.checked;
+            void run(async () => setFolders((await rpc.call('setFolderConfig', { cwd, enabled })).folders));
+          }} />
+        Автоматически импортировать новые чаты этой папки
+      </label>
+      </details>}
+    </details>;
+    })}
+    </div>
+    {selected && <dialog ref={dialogRef} aria-labelledby="vsc-preview-title" onClose={() => setSelected(undefined)}
+      className="m-auto rounded-xl border bg-background text-foreground shadow-xl backdrop:bg-black/60"
+      style={{width: 'min(820px, 96vw)', maxHeight: '92dvh', padding: 0}}>
+      <div className="space-y-4 p-4 sm:p-6">
+        <header className="flex items-center justify-between gap-3">
+          <h3 id="vsc-preview-title" className="text-lg font-semibold">История чата</h3>
+          <button autoFocus className={button} onClick={() => dialogRef.current?.close()}>Закрыть</button>
+        </header>
+        <details className="rounded-lg border px-3 py-2 text-sm">
+          <summary className="cursor-pointer font-medium">Сведения о чате · {selected.cwd.split(/[\\/]/).filter(Boolean).at(-1)}</summary>
+          <p className="mt-2 break-words">{selected.title || 'Без названия'}</p>
+          {selected._meta?.modelId && <p>Модель · {selected._meta.modelId}</p>}
+          {selected._meta?.createdAt && <p>Создан · {new Date(selected._meta.createdAt).toLocaleString()}</p>}
+          {selected.updatedAt && <p>Обновлён · {new Date(selected.updatedAt).toLocaleString()}</p>}
+        </details>
+        <div className="flex flex-wrap items-center gap-2">
+          {sessionAction(selected, pendingReply || !events.length)}
+          <button className={button} disabled={busy} onClick={() => void refreshPreview(selected)}>Обновить историю</button>
+        </div>
+        {error && <p role="alert">{error}</p>}
+        <ol className="space-y-2 overflow-y-auto" style={{maxHeight: '48dvh'}} aria-label="Сообщения">
+          {groups.map((group, index) => group[0].toolId ? <li key={group[0].id ?? index}>
+            <details className="rounded-md bg-muted px-3 py-2 text-sm"><summary className="cursor-pointer">Вызовы инструментов · {group.length}</summary>
+              <ul>{group.map(renderEvent)}</ul>
+            </details>
+          </li> : renderEvent(group[0], index))}
+        </ol>
+      {pendingReply && <p role="status">VS Code готовит ответ…</p>}
+      <form className="space-y-2" onSubmit={event => {
+        event.preventDefault();
+        if (busy || pendingReply || !prompt.trim()) return;
+        const text = prompt.trim();
+        void run(async () => {
+          const reply = await rpc.call('continue', { sessionId: selected.sessionId, text });
+          setEvents(previous => [...previous, { kind: 'user_message_chunk', text }, ...mergeReply(reply.events)]);
+          setPrompt('');
+          if (reply.stopReason !== 'end_turn') setError('VS Code ended the turn with status ' + reply.stopReason);
+        });
+      }}>
+        <label className="block" htmlFor="vscode-session-reply">Ответить в исходном чате</label>
+        <textarea id="vscode-session-reply" className="block w-full border rounded p-2"
+          value={prompt} maxLength={8192} disabled={busy} onChange={event => setPrompt(event.target.value)} />
+        <p>Запросы на выполнение инструментов появятся в VS Code.</p>
+        <button className={button} type="submit" disabled={busy || pendingReply || !prompt.trim()}>Отправить в VS Code</button>
+      </form>
+      </div>
+    </dialog>}
+    </div>
+    <details><summary>Синхронизация истории</summary>
+    <label className="flex items-center gap-2">
+      <input type="checkbox" checked={autoSync} disabled={busy} onChange={event => {
+        const enabled = event.target.checked;
+        setAutoSync(enabled);
+        void run(async () => {
+          try {
+            const result = await rpc.call('setSyncConfig', { enabled });
+            setAutoSync(result.enabled);
+          } catch (cause) {
+            setAutoSync(!enabled);
+            throw cause;
+          }
+        });
+      }} />
+      Обновлять историю импортированных чатов
+    </label>
+    {autoSync && <div role="status" className="space-y-1">
+      <p>{syncStatus?.error || (syncStatus?.running ? 'Синхронизация…' :
+        syncStatus?.lastChecked ? 'Последняя проверка: ' + new Date(syncStatus.lastChecked).toLocaleTimeString() : 'Ожидание синхронизации…')}</p>
+      {!!syncChanges.length && <details>
+        <summary>Обновлено чатов: {syncChanges.filter(chat => chat.synced > 0).length} · Ошибок: {syncChanges.filter(chat => chat.error).length}</summary>
+        <ul>{syncChanges.map(chat => <li key={chat.sessionId}>{chat.title}: {chat.error || `Добавлено реплик: ${chat.synced}`}</li>)}</ul>
+      </details>}
+    </div>}
+    </details>
+  </section>;
+}
+
+function CatalogLink() {
+  const navigate = useBbNavigate();
+  return <button className={button} onClick={() => navigate.toPluginPanel('import')}>Открыть каталог чатов</button>;
+}
+
+export default definePluginApp(app => {
+  app.slots.navPanel({ id: 'catalog', title: 'Чаты VS Code', icon: 'Clock', path: 'import', component: Catalog });
+  app.slots.settingsSection({ id: 'vscode-sessions', component: CatalogLink });
+});

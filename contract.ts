@@ -1,0 +1,53 @@
+import { defineRpcContract } from '@get-bb/plugin-sdk';
+import { z } from 'zod';
+
+const sessionId = z.string().regex(/^vscode-chat-session:\/\/local\/[a-zA-Z0-9_-]+$/);
+const session = z.object({
+  sessionId,
+  cwd: z.string(),
+  title: z.string().nullish(),
+  updatedAt: z.string().nullish(),
+  _meta: z.object({
+    createdAt: z.string().optional(),
+    modelId: z.string().optional(),
+    archived: z.boolean().optional(),
+    active: z.boolean().optional(),
+    responseState: z.number().optional(),
+  }).nullish(),
+});
+export type Session = z.infer<typeof session>;
+const events = z.array(z.object({
+  kind: z.enum(['user_message_chunk', 'agent_message_chunk', 'tool_call', 'tool_call_update', 'file_change']),
+  text: z.string().optional(),
+  toolId: z.string().optional(),
+  title: z.string().nullable().optional(),
+  status: z.string().nullable().optional(),
+  id: z.string().optional(),
+  changes: z.array(z.object({ path: z.string(), kind: z.enum(['add', 'update', 'delete']), diff: z.string() })).optional(),
+}));
+export type SessionEvent = z.infer<typeof events>[number];
+
+export const contract = defineRpcContract({
+  folderConfig: { input: z.object({}), output: z.object({ folders: z.array(z.string()) }) },
+  setFolderConfig: { input: z.object({ cwd: z.string().min(1), enabled: z.boolean() }), output: z.object({ folders: z.array(z.string()) }) },
+  folderCandidates: { input: z.object({}), output: z.object({ sessions: z.array(session) }) },
+  syncConfig: { input: z.object({}), output: z.object({ enabled: z.boolean(), workspace: z.string() }) },
+  setSyncConfig: { input: z.object({ enabled: z.boolean() }), output: z.object({ enabled: z.boolean() }) },
+  list: {
+    input: z.object({ cursor: z.string().max(256).optional() }),
+    output: z.object({
+      sessions: z.array(session),
+      nextCursor: z.string().nullish(),
+      problems: z.array(z.object({ sessionId, message: z.string() })).optional(),
+    }),
+  },
+  history: { input: z.object({ sessionId }), output: z.object({ events, pending: z.boolean() }) },
+  importSnapshot: {
+    input: z.object({ sessionId }),
+    output: z.object({ events, pending: z.boolean(), cwd: z.string(), title: z.string() }),
+  },
+  continue: {
+    input: z.object({ sessionId, text: z.string().trim().min(1).max(8192) }),
+    output: z.object({ events, stopReason: z.string() }),
+  },
+});
