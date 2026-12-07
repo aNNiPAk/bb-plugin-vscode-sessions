@@ -27,6 +27,8 @@ For continuation inside VS Code, configure the Local ACP bridge settings (`node`
 
 By default the plugin reads `%APPDATA%\Code - Insiders`. Set the `profile` plugin setting to use another VS Code Insiders user data directory.
 
+Open a chat preview and use **Скопировать ссылку** to copy a link for VS Code Insiders or Code - OSS. An imported chat also has a BB link for the current BB server. Opening the original requires Local ACP in the corresponding editor and the profile and workspace that hold the chat.
+
 ## Development
 
 Requires a compatible BB CLI and Node.js. From this repository root:

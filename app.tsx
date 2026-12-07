@@ -55,6 +55,8 @@ function Catalog() {
   const [failedSessions, setFailedSessions] = useState(new Set<string>());
   const [catalogProblems, setCatalogProblems] = useState<Array<{ sessionId: string; message: string }>>([]);
   const [error, setError] = useState('');
+  const [copyStatus, setCopyStatus] = useState('');
+  const [copyFallback, setCopyFallback] = useState('');
   const [importResult, setImportResult] = useState<{ total: number; done: number; imported: number; existing: number; skipped: number; failures: string[] }>();
   const [autoSync, setAutoSync] = useState(false);
   const [folders, setFolders] = useState<string[]>([]);
@@ -130,6 +132,8 @@ function Catalog() {
   useEffect(() => { void list(); }, []);
   const list = () => run(readCatalog);
   const open = (session: Session) => run(async () => {
+    setCopyStatus('');
+    setCopyFallback('');
     const history = await rpc.call('history', { sessionId: session.sessionId });
     setEvents(history.events);
     setPendingReply(history.pending);
@@ -169,6 +173,36 @@ function Catalog() {
     return <button className={button} disabled={busy || disabled} onClick={() => void importSession(session, !!binding)}>
       {binding ? 'Импортировать снова' : 'Импортировать'}
     </button>;
+  }
+  async function copyChatLink(link: string) {
+    setCopyStatus('');
+    setCopyFallback('');
+    try {
+      await navigator.clipboard.writeText(link);
+      setCopyStatus('Ссылка скопирована.');
+    } catch {
+      setCopyFallback(link);
+    }
+  }
+  function chatLinks(session: Session) {
+    const id = /^vscode-chat-session:\/\/local\/([a-zA-Z0-9_-]{1,512})$/.exec(session.sessionId)?.[1];
+    if (!id) return null;
+    const binding = bindings.get(bindingKey(session));
+    const original = (scheme: string) => `${scheme}://local-acp.vscode-local-acp/chat/${id}`;
+    return <details>
+      <summary>Скопировать ссылку</summary>
+      <div className="flex flex-wrap gap-2 py-2">
+        <button type="button" className={button} onClick={() => void copyChatLink(original('vscode-insiders'))}>VS Code Insiders</button>
+        <button type="button" className={button} onClick={() => void copyChatLink(original('code-oss'))}>Code - OSS</button>
+        {binding && binding.deletedAt == null && <button type="button" className={button}
+          onClick={() => void copyChatLink(new URL('/threads/' + encodeURIComponent(binding.threadId), window.location.origin).href)}>Чат в BB</button>}
+      </div>
+      {copyStatus && <p role="status">{copyStatus}</p>}
+      {copyFallback && <label className="block">Ссылка для ручного копирования
+        <input className="block w-full rounded-md border p-2" readOnly value={copyFallback}
+          onFocus={event => event.currentTarget.select()} />
+      </label>}
+    </details>;
   }
   async function readCatalog() {
     const all = new Map<string, Session>();
@@ -379,6 +413,7 @@ function Catalog() {
           {sessionAction(selected, pendingReply || !events.length)}
           <button className={button} disabled={busy} onClick={() => void refreshPreview(selected)}>Обновить историю</button>
         </div>
+        {chatLinks(selected)}
         {error && <p role="alert">{error}</p>}
         <ol className="space-y-2 overflow-y-auto" style={{maxHeight: '48dvh'}} aria-label="Сообщения">
           {groups.map((group, index) => group[0].toolId ? <li key={group[0].id ?? index}>
