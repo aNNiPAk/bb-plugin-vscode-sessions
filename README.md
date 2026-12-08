@@ -4,10 +4,10 @@ Browse saved VS Code Insiders chats, import them into BB, and optionally continu
 
 ## Install from GitHub
 
-BB treats Git repositories as managed plugin sources. Install the `main` branch:
+BB treats Git repositories as managed plugin sources. Install the latest compatible release in the 0.2 series:
 
 ```powershell
-bb plugin install git:https://github.com/aNNiPAk/bb-plugin-vscode-sessions.git@main
+bb plugin install 'git:https://github.com/aNNiPAk/bb-plugin-vscode-sessions.git@0.2.x'
 ```
 
 Check for updates and apply them with:
@@ -17,7 +17,7 @@ bb plugin outdated
 bb plugin update vscode-sessions
 ```
 
-The `main` branch tracks the latest code. BB keeps plugin settings when updating a managed source. The plugin runs as full-trust code inside the BB server.
+BB resolves updates from version tags such as `v0.2.1` and keeps plugin settings when updating a managed source. The plugin runs as full-trust code inside the BB server.
 
 ## What it reads
 
