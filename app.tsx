@@ -42,6 +42,12 @@ function Catalog() {
   const navigate = useBbNavigate();
   const [sessions, setSessions] = useState<Session[]>([]);
   const [query, setQuery] = useState('');
+  const [contentQuery, setContentQuery] = useState('');
+  const [contentResults, setContentResults] = useState<{
+    query: string; matches: Array<{ session: Session; excerpt: string }>; total: number; unreadable: number;
+  }>();
+  const [previewQuery, setPreviewQuery] = useState('');
+  const searchMatchFocused = useRef(false);
   const [checked, setChecked] = useState(new Set<string>());
   const [bindings, setBindings] = useState(new Map<string, Binding>());
   const [bindingsReady, setBindingsReady] = useState(false);
@@ -131,9 +137,14 @@ function Catalog() {
 
   useEffect(() => { void list(); }, []);
   const list = () => run(readCatalog);
-  const open = (session: Session) => run(async () => {
+  const open = (session: Session, matchQuery = '') => run(async () => {
     setCopyStatus('');
     setCopyFallback('');
+    searchMatchFocused.current = false;
+    setPreviewQuery(matchQuery);
+    setEvents([]);
+    setPendingReply(false);
+    if (matchQuery) setSelected(session);
     const history = await rpc.call('history', { sessionId: session.sessionId });
     setEvents(history.events);
     setPendingReply(history.pending);
@@ -275,13 +286,24 @@ function Catalog() {
     dialogRef.current?.showModal();
     return () => opener.current?.focus();
   }, [selected?.sessionId]);
+  useEffect(() => {
+    if (!selected || !previewQuery || searchMatchFocused.current) return;
+    const match = dialogRef.current?.querySelector('[data-search-match]');
+    if (!match) return;
+    match.scrollIntoView({ block: 'center' });
+    searchMatchFocused.current = true;
+  }, [selected?.sessionId, previewQuery, events]);
   const groups: SessionEvent[][] = [];
   for (const event of events) {
     const last = groups.at(-1);
     if (event.toolId && last?.[0].toolId) last.push(event);
     else groups.push([event]);
   }
-  const renderEvent = (event: SessionEvent, index: number) => <li key={event.id ?? index} className={event.toolId ? "py-1 text-sm" : "rounded-lg border p-3 whitespace-pre-wrap break-words"}>
+  const renderEvent = (event: SessionEvent, index: number) => {
+    const matches = !event.toolId && !!previewQuery &&
+      event.text?.replace(/\s+/gu, ' ').toLowerCase().includes(previewQuery);
+    return <li key={event.id ?? index} data-search-match={matches || undefined}
+      className={event.toolId ? "py-1 text-sm" : "rounded-lg border p-3 whitespace-pre-wrap break-words" + (matches ? " ring-2 ring-primary" : "")}>
           {!event.toolId && <strong className="mb-1 block text-sm">{event.kind === 'user_message_chunk' ? 'Вы' : event.kind === 'agent_message_chunk' ? 'Ассистент' : event.kind === 'file_change' ? 'Изменения файлов' : 'Инструмент'}</strong>}
           {event.toolId && <details>
             <summary>{[event.title || event.toolId, event.status].filter(Boolean).join(' · ')}</summary>
@@ -298,6 +320,7 @@ function Catalog() {
           })}
           {!event.toolId && event.text && <div><HistoryText text={event.text} /></div>}
         </li>;
+  };
   const targets = checked.size ? sessions.filter(s => checked.has(s.sessionId)) : visible;
   const scope = checked.size ? 'выбранные' : needle ? 'найденные' : 'весь профиль';
   return <section className="mx-auto w-full max-w-6xl space-y-4 p-4">
@@ -309,6 +332,36 @@ function Catalog() {
       <input className="min-w-0 flex-1 rounded-md border px-3 py-2" type="search" aria-label="Поиск чатов" placeholder="Поиск по названию или папке" value={query} onChange={e => setQuery(e.target.value)} />
       {bindingsReady && sessions.length > 1 && <button className={button} disabled={busy || !targets.length} onClick={() => void importGroup(targets)}>Импортировать {scope} ({targets.length})</button>}
     </div>
+    <details className="space-y-2 rounded-md border p-3">
+      <summary>Поиск по содержимому</summary>
+      <form className="flex flex-wrap gap-2" onSubmit={event => {
+        event.preventDefault();
+        const text = contentQuery.trim();
+        if (busy || !text) return;
+        setContentResults(undefined);
+        void run(async () => setContentResults({ query: text, ...await rpc.call('search', { query: text }) }));
+      }}>
+        <input className="min-w-0 flex-1 rounded-md border px-3 py-2" type="search" aria-label="Поиск по содержимому"
+          placeholder="Фраза из сообщения или имя файла" value={contentQuery} maxLength={200}
+          onChange={event => setContentQuery(event.target.value)} />
+        <button className={button} type="submit" disabled={busy || !contentQuery.trim()}>Найти</button>
+      </form>
+      {contentResults && <>
+        <p role="status">Совпадений для «{contentResults.query}»: {contentResults.total}
+          {contentResults.total > contentResults.matches.length && ` · Показано: ${contentResults.matches.length}`}
+          {!!contentResults.unreadable && ` · Не удалось прочитать: ${contentResults.unreadable}`}</p>
+        <ul className="max-h-96 space-y-2 overflow-auto">
+          {contentResults.matches.map(({ session, excerpt }) => <li key={session.sessionId} className="rounded border p-2">
+            <button type="button" className="text-left font-medium underline" disabled={busy} onClick={event => {
+              opener.current = event.currentTarget;
+              void open(session, contentResults.query.replace(/\s+/gu, ' ').toLowerCase());
+            }}>{session.title || 'Без названия'}</button>
+            <p className="break-all text-sm text-muted-foreground">{session.cwd || 'Без папки проекта'}</p>
+            <p className="break-words text-sm">{excerpt}</p>
+          </li>)}
+        </ul>
+      </>}
+    </details>
     {loaded && !busy && !bindingsReady && <p role="status" className="text-sm text-muted-foreground">Состояние импорта неизвестно. BB не вернул список связанных чатов.</p>}
     {importResult && <div className="space-y-2 rounded-md border p-3">
       <p role="status">Обработано {importResult.done} из {importResult.total} · Импортировано: {importResult.imported} · Уже в BB: {importResult.existing} · Пропущено: {importResult.skipped} · Ошибок: {importResult.failures.length}</p>
@@ -403,14 +456,14 @@ function Catalog() {
           <button autoFocus className={button} onClick={() => dialogRef.current?.close()}>Закрыть</button>
         </header>
         <details className="rounded-lg border px-3 py-2 text-sm">
-          <summary className="cursor-pointer font-medium">Сведения о чате · {selected.cwd.split(/[\\/]/).filter(Boolean).at(-1)}</summary>
+          <summary className="cursor-pointer font-medium">Сведения о чате · {selected.cwd.split(/[\\/]/).filter(Boolean).at(-1) || 'Без папки проекта'}</summary>
           <p className="mt-2 break-words">{selected.title || 'Без названия'}</p>
           {selected._meta?.modelId && <p>Модель · {selected._meta.modelId}</p>}
           {selected._meta?.createdAt && <p>Создан · {new Date(selected._meta.createdAt).toLocaleString()}</p>}
           {selected.updatedAt && <p>Обновлён · {new Date(selected.updatedAt).toLocaleString()}</p>}
         </details>
         <div className="flex flex-wrap items-center gap-2">
-          {sessionAction(selected, pendingReply || !events.length)}
+          {selected.cwd && sessionAction(selected, pendingReply || !events.length)}
           <button className={button} disabled={busy} onClick={() => void refreshPreview(selected)}>Обновить историю</button>
         </div>
         {chatLinks(selected)}
@@ -423,7 +476,7 @@ function Catalog() {
           </li> : renderEvent(group[0], index))}
         </ol>
       {pendingReply && <p role="status">VS Code готовит ответ…</p>}
-      <form className="space-y-2" onSubmit={event => {
+      {selected.cwd && <form className="space-y-2" onSubmit={event => {
         event.preventDefault();
         if (busy || pendingReply || !prompt.trim()) return;
         const text = prompt.trim();
@@ -439,7 +492,7 @@ function Catalog() {
           value={prompt} maxLength={8192} disabled={busy} onChange={event => setPrompt(event.target.value)} />
         <p>Запросы на выполнение инструментов появятся в VS Code.</p>
         <button className={button} type="submit" disabled={busy || pendingReply || !prompt.trim()}>Отправить в VS Code</button>
-      </form>
+      </form>}
       </div>
     </dialog>}
     </div>

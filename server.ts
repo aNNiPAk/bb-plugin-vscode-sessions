@@ -176,6 +176,7 @@ export default function register(bb: BbPluginApi) {
     },
     async list(input) { return contract.list.output.parse(await readProfile('list', input)); },
     async history(input) { return contract.history.output.parse(await readProfile('history', input)); },
+    async search(input) { return contract.search.output.parse(await readProfile('search', input)); },
     async importSnapshot(input) {
       const snapshot = contract.importSnapshot.output.parse(await readProfile('importSnapshot', input));
       if (!snapshot.pending && snapshot.events.length) await ensureWorkspace(snapshot.cwd);

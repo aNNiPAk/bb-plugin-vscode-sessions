@@ -3,7 +3,7 @@ import { createHash } from 'node:crypto';
 import path from 'node:path';
 import {
   listWorkspaceStorages, listEmptyWindowStorage, listSavedSessionIds,
-  readSavedSession, readSavedSessionIndex, readSavedEditingTimeline, projectSavedSession,
+  readSavedSession, readSavedSessionIndex, readSavedEditingTimeline, projectSavedSession, savedSearchTexts,
 } from './lib/vscode-profile-reader.mjs';
 
 const sessionUri = id => 'vscode-chat-session://local/' + Buffer.from(id, 'utf8').toString('base64url');
@@ -26,11 +26,15 @@ async function enumerateSaved(profileDir) {
   return records.sort((a, b) => (a.workspace ?? '').localeCompare(b.workspace ?? '') || a.sessionId.localeCompare(b.sessionId));
 }
 
-async function loadRecord(record) {
+async function loadRecord(record, allowMissingFolder = false) {
   const data = await readSavedSession(record.storage, record.id, record.sessionDirectory);
   let cwd = record.workspace;
-  if (record.emptyWindow && !data.workingDirectory) throw Error('An empty-window session has no saved project folder');
-  if (record.workspaceFile && !data.workingDirectory) throw Error('A multi-folder workspace session has no saved working folder');
+  if (!data.workingDirectory && (record.emptyWindow || record.workspaceFile)) {
+    if (!allowMissingFolder) throw Error(record.emptyWindow
+      ? 'An empty-window session has no saved project folder'
+      : 'A multi-folder workspace session has no saved working folder');
+    cwd = '';
+  }
   if (data.workingDirectory) {
     if (typeof data.workingDirectory !== 'string') throw Error('Unsupported chat working directory');
     try { cwd = fileURLToPath(data.workingDirectory); } catch { throw Error('Unsupported chat working directory'); }
@@ -47,6 +51,21 @@ async function loadRecord(record) {
     createdAt: safeDate(data.creationDate), modelId: latestRequest?.modelId, active, responseState };
 }
 
+function sessionSummary({ cwd, sessionId, title, updatedAt, createdAt, modelId, active, responseState }) {
+  return { cwd, sessionId, title, updatedAt, _meta: { createdAt, modelId, active, responseState } };
+}
+
+function findExcerpt(data, query) {
+  for (const text of savedSearchTexts(data)) {
+    const compact = text.replace(/\s+/gu, ' ').trim();
+    const match = query.exec(compact);
+    if (!match) continue;
+    const start = Math.max(0, match.index - 60);
+    const end = Math.min(compact.length, match.index + match[0].length + 100);
+    return (start ? '…' : '') + compact.slice(start, end) + (end < compact.length ? '…' : '');
+  }
+}
+
 export function profileErrorCode(error) {
   const message = String(error?.message ?? error ?? '');
   return /changed during reading|Incomplete journal|not saved yet/i.test(message) ? 'PROFILE_BUSY'
@@ -58,8 +77,30 @@ export function profileErrorCode(error) {
 
 export async function readProfileOperation(profileDir, request) {
   if (!profileDir || !path.isAbsolute(profileDir)) throw Error('A VS Code user data directory is required');
-  if (!['list', 'history', 'importSnapshot', 'locate'].includes(request.operation)) throw Error('Unsupported profile operation');
+  if (!['list', 'search', 'history', 'importSnapshot', 'locate'].includes(request.operation)) throw Error('Unsupported profile operation');
   const records = await enumerateSaved(profileDir);
+  if (request.operation === 'search') {
+    const query = typeof request.query === 'string' ? request.query.trim().replace(/\s+/gu, ' ') : '';
+    if (!query || query.length > 200) throw Error('Invalid search query');
+    const pattern = new RegExp(query.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'iu');
+    const matches = [];
+    let total = 0;
+    let unreadable = 0;
+    for (const item of records) {
+      try {
+        const record = await loadRecord(item, true);
+        const excerpt = findExcerpt(record.data, pattern);
+        if (!excerpt) continue;
+        total++;
+        matches.push({ session: sessionSummary(record), excerpt });
+        matches.sort((a, b) => (b.session.updatedAt ?? '').localeCompare(a.session.updatedAt ?? ''));
+        if (matches.length > 50) matches.pop();
+      } catch {
+        unreadable++;
+      }
+    }
+    return { matches, total, unreadable };
+  }
   if (request.operation === 'list') {
     const fingerprint = createHash('sha256').update(JSON.stringify(records.map(item => [item.storage, item.sessionId]))).digest('hex');
     let offset = 0;
@@ -82,9 +123,7 @@ export async function readProfileOperation(profileDir, request) {
         problems.push({ sessionId: item.sessionId, message });
       }
     }
-    return { sessions: page.map(({ cwd, sessionId, title, updatedAt, createdAt, modelId, active, responseState }) => ({
-      cwd, sessionId, title, updatedAt, _meta: { createdAt, modelId, active, responseState },
-    })), problems, nextCursor: offset + 50 < records.length ? Buffer.from(JSON.stringify({
+    return { sessions: page.map(sessionSummary), problems, nextCursor: offset + 50 < records.length ? Buffer.from(JSON.stringify({
       version: 1, offset: offset + 50, fingerprint,
     })).toString('base64url') : undefined };
   }
@@ -92,7 +131,7 @@ export async function readProfileOperation(profileDir, request) {
   if (!/^vscode-chat-session:\/\/local\/[a-zA-Z0-9_-]+$/.test(request.sessionId ?? '')) throw Error('Invalid session ID');
   const match = records.find(item => item.sessionId === request.sessionId);
   if (!match) throw Error('Saved session not found');
-  const record = await loadRecord(match);
+  const record = await loadRecord(match, request.operation === 'history');
   if (request.operation === 'locate') return { cwd: record.cwd };
   const timeline = record.emptyWindow ? undefined : await readSavedEditingTimeline(record.storage, record.id);
   const after = await readSavedSession(record.storage, record.id, record.sessionDirectory);

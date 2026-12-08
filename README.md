@@ -29,6 +29,8 @@ For continuation inside VS Code, configure the Local ACP bridge settings (`node`
 
 By default the plugin reads `%APPDATA%\Code - Insiders`. Set the `profile` plugin setting to use another VS Code Insiders user data directory.
 
+Open **Поиск по содержимому** in the catalog to find a phrase in saved prompts, replies, or file references. Results show a matching excerpt and open the chat preview. Chats without a saved project folder are included. Search reads the profile on demand and shows up to 50 of the newest matches.
+
 Open a chat preview and use **Скопировать ссылку** to copy a link for VS Code Insiders or Code - OSS. An imported chat also has a BB link for the current BB server. Opening the original requires Local ACP in the corresponding editor and the profile and workspace that hold the chat.
 
 ## Development
