@@ -19,6 +19,8 @@ bb plugin update vscode-sessions
 
 BB resolves updates from version tags such as `v0.2.1` and keeps plugin settings when updating a managed source. The plugin runs as full-trust code inside the BB server.
 
+On Windows, if BB reports `Filename too long` during Git installation or update, run `git config --global core.longpaths true` under the Windows account that runs the BB server, then retry.
+
 ## What it reads
 
 The catalog and import path read the configured VS Code Insiders profile directly on the BB host. Chat data is not uploaded to GitHub. Missing file diffs are called out in the imported history while the available chat transcript is retained.
