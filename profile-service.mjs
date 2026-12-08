@@ -85,8 +85,16 @@ export function profileErrorCode(error) {
 
 export async function readProfileOperation(profileDir, request) {
   if (!profileDir || !path.isAbsolute(profileDir)) throw Error('A VS Code user data directory is required');
-  if (!['list', 'search', 'history', 'importSnapshot', 'locate'].includes(request.operation)) throw Error('Unsupported profile operation');
+  if (!['list', 'search', 'history', 'importSnapshot', 'locate', 'validateAssignment'].includes(request.operation)) throw Error('Unsupported profile operation');
   const records = await enumerateSaved(profileDir);
+  if (request.operation === 'validateAssignment') {
+    const byId = new Map(records.map(record => [record.sessionId, record]));
+    for (const id of request.sessionIds) {
+      const record = byId.get(id);
+      if (!record || (await loadRecord(record, true)).cwd) throw Error('Selected chat has a saved folder or no longer exists');
+    }
+    return { ok: true };
+  }
   if (request.operation === 'search') {
     const query = typeof request.query === 'string' ? request.query.trim().replace(/\s+/gu, ' ') : '';
     if (!query || query.length > 200) throw Error('Invalid search query');
@@ -123,7 +131,7 @@ export async function readProfileOperation(profileDir, request) {
     const page = [];
     const problems = [];
     for (const item of records.slice(offset, offset + 50)) {
-      try { page.push(await loadRecord(item)); }
+      try { page.push(await loadRecord(item, true)); }
       catch (error) {
         const message = /empty-window session has no saved project folder/i.test(String(error?.message))
           ? 'This chat has no saved project folder, so it cannot be grouped into a BB project.'
@@ -133,13 +141,14 @@ export async function readProfileOperation(profileDir, request) {
     }
     return { sessions: page.map(sessionSummary), problems, nextCursor: offset + 50 < records.length ? Buffer.from(JSON.stringify({
       version: 1, offset: offset + 50, fingerprint,
-    })).toString('base64url') : undefined };
+    })).toString('base64url') : null };
   }
 
   if (!/^vscode-chat-session:\/\/local\/[a-zA-Z0-9_-]+$/.test(request.sessionId ?? '')) throw Error('Invalid session ID');
   const match = records.find(item => item.sessionId === request.sessionId);
   if (!match) throw Error('Saved session not found');
-  const record = await loadRecord(match, request.operation === 'history');
+  const record = await loadRecord(match, request.operation === 'history' ||
+    (request.operation === 'importSnapshot' && !!request.destination));
   if (request.operation === 'locate') return { cwd: record.cwd };
   const timeline = record.emptyWindow ? undefined : await readSavedEditingTimeline(record.storage, record.id);
   const after = await readSavedSession(record.storage, record.id, record.sessionDirectory);
@@ -150,5 +159,5 @@ export async function readProfileOperation(profileDir, request) {
   const snapshot = projectSavedSession(record.data, timeline, { workspaceDir: record.cwd });
   if (snapshot.unsupported.length) throw Error('Saved session contains unsupported data: ' + snapshot.unsupported.join(', '));
   if (request.operation === 'history') return { events: snapshot.events, pending: snapshot.pending };
-  return { events: snapshot.events, pending: snapshot.pending, cwd: record.cwd, title: record.title };
+  return { events: snapshot.events, pending: snapshot.pending, cwd: record.cwd || request.destination, title: record.title };
 }

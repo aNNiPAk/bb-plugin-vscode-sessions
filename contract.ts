@@ -42,6 +42,13 @@ export const contract = defineRpcContract({
     }),
   },
   history: { input: z.object({ sessionId }), output: z.object({ events, pending: z.boolean() }) },
+  assignImport: {
+    input: z.object({
+      sessionIds: z.array(sessionId).min(1).max(100),
+      cwd: z.string().regex(/^[A-Za-z]:[\\/]/).max(2048),
+    }),
+    output: z.object({ ok: z.literal(true) }),
+  },
   search: {
     input: z.object({ query: z.string().trim().min(1).max(200) }),
     output: z.object({

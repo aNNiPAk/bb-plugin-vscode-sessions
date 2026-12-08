@@ -15,6 +15,7 @@ export default function register(bb: BbPluginApi) {
     profile: { type: 'string', label: 'VS Code Insiders user data directory', default: '' },
     autoSync: { type: 'boolean', label: 'Automatically sync imported chats', default: false },
     folderRules: { type: 'string', label: 'Folder import rules by profile', default: '{}' },
+    importAssignments: { type: 'string', label: 'Manual import destinations by profile', default: '{}' },
   });
   let running = 0;
   const prepared = new Map<string, number>();
@@ -122,6 +123,12 @@ export default function register(bb: BbPluginApi) {
   }
 
   const pathKey = (value: string) => win32.normalize(value).replace(/\\+$/, '').toLowerCase();
+  async function assignments() {
+    const { profile, importAssignments } = await settings.get();
+    const key = pathKey(profile || join(process.env.APPDATA || '', 'Code - Insiders'));
+    const profiles: Record<string, Record<string, string>> = JSON.parse(importAssignments || '{}');
+    return { profiles, key, chats: profiles[key] ?? {} };
+  }
   async function rules() {
     const { profile, folderRules } = await settings.get();
     const key = pathKey(profile || join(process.env.APPDATA || '', 'Code - Insiders'));
@@ -136,7 +143,7 @@ export default function register(bb: BbPluginApi) {
     do {
       const page = contract.list.output.parse(await readProfile('list', cursor ? { cursor } : {}));
       if (page.problems?.length) throw new Error('Не удалось прочитать весь каталог для автоимпорта.');
-      sessions.push(...page.sessions);
+      sessions.push(...page.sessions.filter(session => session.cwd));
       cursor = page.nextCursor ?? undefined;
       if (cursor && cursors.has(cursor)) throw new Error('Повтор страницы каталога.');
       if (cursor) cursors.add(cursor);
@@ -144,6 +151,7 @@ export default function register(bb: BbPluginApi) {
     return sessions;
   }
   let savingRules = Promise.resolve();
+  let savingAssignments = Promise.resolve();
   bb.rpc.register(contract, {
     async folderConfig() { return { folders: Object.keys((await rules()).folders) }; },
     async setFolderConfig({ cwd, enabled }) {
@@ -177,9 +185,27 @@ export default function register(bb: BbPluginApi) {
     async list(input) { return contract.list.output.parse(await readProfile('list', input)); },
     async history(input) { return contract.history.output.parse(await readProfile('history', input)); },
     async search(input) { return contract.search.output.parse(await readProfile('search', input)); },
+    async assignImport({ sessionIds, cwd }) {
+      const save = savingAssignments.then(async () => {
+        const { profiles, key, chats } = await assignments();
+        await readProfile('validateAssignment', { sessionIds });
+        if (sessionIds.some(id => chats[id] && pathKey(chats[id]) !== pathKey(cwd))) {
+          throw new Error('Some selected chats already have an import destination. Retry them with the original project.');
+        }
+        for (const id of sessionIds) chats[id] = cwd;
+        profiles[key] = chats;
+        await settings.experimental_set({ importAssignments: JSON.stringify(profiles) });
+        return { ok: true as const };
+      });
+      savingAssignments = save.then(() => {}, () => {});
+      return save;
+    },
     async importSnapshot(input) {
-      const snapshot = contract.importSnapshot.output.parse(await readProfile('importSnapshot', input));
-      if (!snapshot.pending && snapshot.events.length) await ensureWorkspace(snapshot.cwd);
+      const destination = (await assignments()).chats[input.sessionId];
+      const snapshot = contract.importSnapshot.output.parse(await readProfile('importSnapshot', { ...input, destination }));
+      if (!snapshot.pending && snapshot.events.length && (!destination || pathKey(snapshot.cwd) !== pathKey(destination))) {
+        await ensureWorkspace(snapshot.cwd);
+      }
       return snapshot;
     },
     async continue(input) {

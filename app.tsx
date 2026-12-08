@@ -4,6 +4,9 @@ import type { contract, Session, SessionEvent } from './contract.js';
 
 const button = 'rounded-md border px-3 py-1.5 disabled:opacity-50';
 type Binding = { sessionId: string; threadId: string; cwd: string; deletedAt: unknown };
+type ImportWorkspace = { id: string; projectId: string; path: string; lifecycle?: { teardown?: unknown } };
+type NamedDestination = { id: string; name: string };
+const workspaceKey = (value: string) => value.replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase();
 const bindingKey = (s: { sessionId: string; cwd: string }) =>
   JSON.stringify([s.cwd.replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase(), s.sessionId]);
 
@@ -49,6 +52,13 @@ function Catalog() {
   const [previewQuery, setPreviewQuery] = useState('');
   const searchMatchFocused = useRef(false);
   const [checked, setChecked] = useState(new Set<string>());
+  const [unassignedSelection, setUnassignedSelection] = useState(new Set<string>());
+  const unassignedPanel = useRef<HTMLDetailsElement>(null);
+  const [destinations, setDestinations] = useState<{ projects: NamedDestination[]; sections: NamedDestination[]; workspaces: ImportWorkspace[] }>();
+  const [destinationProject, setDestinationProject] = useState('');
+  const [destinationWorkspace, setDestinationWorkspace] = useState('');
+  const [destinationSection, setDestinationSection] = useState('');
+  const [placement, setPlacement] = useState<{ completed: number; errors: string[] }>();
   const [bindings, setBindings] = useState(new Map<string, Binding>());
   const [bindingsReady, setBindingsReady] = useState(false);
   const [selected, setSelected] = useState<Session>();
@@ -167,6 +177,68 @@ function Catalog() {
     }));
     return { threadId, created: response.status === 201 };
   }
+  async function bbRequest<T>(route: string, init?: RequestInit): Promise<T> {
+    const response = await fetch('/api/v1/' + route, init);
+    if (!response.ok) throw new Error('BB не смог выполнить запрос (' + response.status + ').');
+    return response.json();
+  }
+  const loadDestinations = () => run(async () => {
+    const [projects, sections] = await Promise.all([
+      bbRequest<NamedDestination[]>('projects'),
+      bbRequest<NamedDestination[]>('thread-sections'),
+    ]);
+    const workspaces: ImportWorkspace[] = [];
+    for (let offset = 0; ; offset += 100) {
+      const page = await bbRequest<ImportWorkspace[]>('environments?status=ready&limit=100&offset=' + offset);
+      workspaces.push(...page);
+      if (page.length < 100) break;
+      if (offset >= 9900) throw new Error('Слишком много рабочих папок BB.');
+    }
+    const ready = workspaces.filter(item => !item.lifecycle?.teardown && typeof item.path === 'string' && /^[A-Za-z]:[\\/]/.test(item.path));
+    const byPath = new Map<string, number>();
+    for (const item of ready) byPath.set(workspaceKey(item.path), (byPath.get(workspaceKey(item.path)) ?? 0) + 1);
+    setDestinations({ projects, sections, workspaces: ready.filter(item => byPath.get(workspaceKey(item.path)) === 1) });
+  });
+  const toggleUnassigned = (id: string, enabled: boolean) => setUnassignedSelection(previous => {
+    const next = new Set(previous);
+    if (enabled && next.size < 100) next.add(id);
+    if (!enabled) next.delete(id);
+    return next;
+  });
+  const placeUnassigned = () => run(async () => {
+    const workspace = destinations?.workspaces.find(item => item.id === destinationWorkspace && item.projectId === destinationProject);
+    if (!workspace || !destinationSection || !bindingsReady) return;
+    const selected = sessions.filter(item => !item.cwd && unassignedSelection.has(item.sessionId));
+    if (!selected.length) return;
+    const errors: string[] = [];
+    let completed = 0;
+    const assigned = selected.filter(session => {
+      const linked = [...bindings.values()].find(binding => binding.sessionId === session.sessionId && binding.deletedAt == null);
+      if (!linked || workspaceKey(linked.cwd) === workspaceKey(workspace.path)) return true;
+      errors.push((session.title || session.sessionId) + ' · чат уже импортирован в другую рабочую папку.');
+      return false;
+    });
+    setPlacement(undefined);
+    if (assigned.length) await rpc.call('assignImport', { sessionIds: assigned.map(item => item.sessionId), cwd: workspace.path });
+    for (const session of assigned) {
+      try {
+        const { threadId } = await importOne({ ...session, cwd: workspace.path });
+        const route = 'threads/' + encodeURIComponent(threadId);
+        const thread = await bbRequest<{ projectId: string; environmentId: string }>(route);
+        if (thread.projectId !== workspace.projectId || thread.environmentId !== workspace.id) {
+          throw new Error('BB вернул чат из другой рабочей папки.');
+        }
+        const updated = await bbRequest<{ sectionId: string }>(route, { method: 'PATCH', headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ sectionId: destinationSection }) });
+        if (updated.sectionId !== destinationSection) throw new Error('BB не подтвердил выбранный раздел.');
+        completed++;
+        toggleUnassigned(session.sessionId, false);
+      } catch (cause) {
+        errors.push((session.title || session.sessionId) + ' · ' + (cause instanceof Error ? cause.message : 'Не удалось импортировать.'));
+      }
+    }
+    setPlacement({ completed, errors });
+  });
   const refreshPreview = (session: Session) => run(async () => {
     const history = await rpc.call('history', { sessionId: session.sessionId });
     setEvents(history.events);
@@ -273,7 +345,8 @@ function Catalog() {
     }
   });
   const needle = query.trim().toLocaleLowerCase();
-  const visible = sessions.filter(s => [s.title, s.cwd].some(value => value?.toLocaleLowerCase().includes(needle)));
+  const visible = sessions.filter(s => s.cwd && [s.title, s.cwd].some(value => value?.toLocaleLowerCase().includes(needle)));
+  const unassigned = sessions.filter(s => !s.cwd && !s._meta?.active);
 
   const withoutFolder = catalogProblems.filter(item => item.message.startsWith('This chat has no saved project folder'));
   const otherProblems = catalogProblems.filter(item => !withoutFolder.includes(item));
@@ -321,7 +394,7 @@ function Catalog() {
           {!event.toolId && event.text && <div><HistoryText text={event.text} /></div>}
         </li>;
   };
-  const targets = checked.size ? sessions.filter(s => checked.has(s.sessionId)) : visible;
+  const targets = checked.size ? sessions.filter(s => s.cwd && checked.has(s.sessionId)) : visible;
   const scope = checked.size ? 'выбранные' : needle ? 'найденные' : 'весь профиль';
   return <section className="mx-auto w-full max-w-6xl space-y-4 p-4">
     <header className="flex flex-wrap items-center justify-between gap-2">
@@ -358,6 +431,13 @@ function Catalog() {
             }}>{session.title || 'Без названия'}</button>
             <p className="break-all text-sm text-muted-foreground">{session.cwd || 'Без папки проекта'}</p>
             <p className="break-words text-sm">{excerpt}</p>
+            {!session.cwd && unassigned.some(item => item.sessionId === session.sessionId) &&
+              <button type="button" className={button} disabled={busy || unassignedSelection.size >= 100} onClick={() => {
+                toggleUnassigned(session.sessionId, true);
+                if (!unassignedPanel.current) return;
+                unassignedPanel.current.open = true;
+                unassignedPanel.current.scrollIntoView({ block: 'start' });
+              }}>Выбрать для импорта</button>}
           </li>)}
         </ul>
       </>}
@@ -374,6 +454,53 @@ function Catalog() {
     </div>}
     {busy && (!importResult || importResult.done === importResult.total) && <p role="status">Выполняется запрос…</p>}
     {error && <p role="alert">{error}</p>}
+    {!!unassigned.length && <details ref={unassignedPanel} className="space-y-2 rounded-md border p-3">
+      <summary>Назначить проект чатам без папки · {unassigned.length}</summary>
+      <ul className="max-h-56 overflow-y-auto">
+        {unassigned.map(session => <li key={session.sessionId} className="flex items-center gap-2">
+          <label className="flex items-center gap-2">
+            <input type="checkbox" checked={unassignedSelection.has(session.sessionId)} disabled={busy || (!unassignedSelection.has(session.sessionId) && unassignedSelection.size >= 100)}
+              onChange={event => toggleUnassigned(session.sessionId, event.target.checked)} />
+            {session.title || 'Без названия'}
+          </label>
+          <button type="button" className="underline" disabled={busy} onClick={event => {
+            opener.current = event.currentTarget;
+            void open(session);
+          }}>История</button>
+        </li>)}
+      </ul>
+      {!destinations && <button className={button} disabled={busy} onClick={() => void loadDestinations()}>Загрузить проекты и разделы BB</button>}
+      {destinations && <div className="flex flex-wrap gap-2">
+        <select aria-label="Проект BB" value={destinationProject} disabled={busy} onChange={event => {
+          setDestinationProject(event.target.value);
+          setDestinationWorkspace('');
+        }}>
+          <option value="">Выберите проект BB</option>
+          {destinations.projects.filter(project => destinations.workspaces.some(item => item.projectId === project.id))
+            .map(project => <option key={project.id} value={project.id}>{project.name}</option>)}
+        </select>
+        <select aria-label="Рабочая папка BB" value={destinationWorkspace} disabled={busy || !destinationProject}
+          onChange={event => setDestinationWorkspace(event.target.value)}>
+          <option value="">Выберите рабочую папку</option>
+          {destinations.workspaces.filter(item => item.projectId === destinationProject)
+            .map(item => <option key={item.id} value={item.id}>{item.path}</option>)}
+        </select>
+        <select aria-label="Раздел BB" value={destinationSection} disabled={busy}
+          onChange={event => setDestinationSection(event.target.value)}>
+          <option value="">Выберите раздел BB</option>
+          {destinations.sections.map(section => <option key={section.id} value={section.id}>{section.name}</option>)}
+        </select>
+        <button className={button} disabled={busy || !bindingsReady || !destinationWorkspace || !destinationSection || !unassignedSelection.size}
+          onClick={() => void placeUnassigned()}>Импортировать ({unassignedSelection.size})</button>
+        {!destinations.workspaces.length && <p>У проектов BB нет доступных рабочих папок с уникальным путём.</p>}
+        {!destinations.sections.length && <p>Создайте раздел в BB и обновите список.</p>}
+        <button className={button} disabled={busy} onClick={() => void loadDestinations()}>Обновить список</button>
+      </div>}
+      {placement && <div role="status">
+        <p>Размещено в разделе: {placement.completed} · Ошибок: {placement.errors.length}</p>
+        <ul>{placement.errors.map((message, index) => <li key={index}>{message}</li>)}</ul>
+      </div>}
+    </details>}
     {!!withoutFolder.length && <details className="rounded-md border p-3">
       <summary>Без папки проекта · {withoutFolder.length}</summary>
       <p>У этих чатов нет сохранённого пути к папке. Для импорта в BB нужна папка проекта.</p>
@@ -384,7 +511,7 @@ function Catalog() {
       <ul>{otherProblems.map(item => <li key={item.sessionId}>{item.message} · <code className="select-all break-all">{item.sessionId}</code></li>)}</ul>
     </details>}
     {loaded && !sessions.length && <p>No saved VS Code sessions found.</p>}
-    {loaded && !!sessions.length && !visible.length && <p>Совпадений нет.</p>}
+    {loaded && !!needle && !visible.length && <p>В чатах с папкой совпадений нет.</p>}
     <div>
     <div className="space-y-3">
     {[...new Set(visible.map(session => session.cwd))].map(cwd => {

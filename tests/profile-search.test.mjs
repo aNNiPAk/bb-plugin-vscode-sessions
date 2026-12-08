@@ -45,4 +45,13 @@ test('search finds saved messages and file links without requiring an importable
   const history = await readProfileOperation(profile, { operation: 'history', sessionId });
   assert.equal(history.events.at(-1).text, 'Результат проверки');
   await assert.rejects(readProfileOperation(profile, { operation: 'importSnapshot', sessionId }), /no saved project folder/);
+  const destination = 'R:\\selected-project';
+  assert.deepEqual(await readProfileOperation(profile, { operation: 'validateAssignment', sessionIds: [sessionId] }), { ok: true });
+  const snapshot = await readProfileOperation(profile, { operation: 'importSnapshot', sessionId, destination });
+  assert.equal(snapshot.cwd, destination);
+  assert.deepEqual(snapshot.events, history.events);
+  const projectSessionId = (await search('config.ts')).matches[0].session.sessionId;
+  await assert.rejects(readProfileOperation(profile, { operation: 'validateAssignment', sessionIds: [projectSessionId] }), /has a saved folder/);
+  const normalSnapshot = await readProfileOperation(profile, { operation: 'importSnapshot', sessionId: projectSessionId, destination });
+  assert.equal(normalSnapshot.cwd, profile);
 });

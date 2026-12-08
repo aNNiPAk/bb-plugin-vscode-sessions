@@ -31,6 +31,8 @@ By default the plugin reads `%APPDATA%\Code - Insiders`. Set the `profile` plugi
 
 Open **Поиск по содержимому** in the catalog to find a phrase in saved prompts, replies, or file references. Results show a matching excerpt and open the chat preview. Chats without a saved project folder are included. Search reads the profile on demand and shows up to 50 of the newest matches.
 
+To import chats without a saved folder, open **Назначить проект чатам без папки**, select the chats, and choose a BB project, one of its ready workspaces and an existing section. This uses the existing VS Code import patch for BB. If BB imports a chat but fails to place it in the section, retry with the same workspace to place the existing chat. The chosen workspace is stored in BB for subsequent imports and does not change the VS Code profile.
+
 Open a chat preview and use **Скопировать ссылку** to copy a link for VS Code Insiders or Code - OSS. An imported chat also has a BB link for the current BB server. Opening the original requires Local ACP in the corresponding editor and the profile and workspace that hold the chat.
 
 ## Development
