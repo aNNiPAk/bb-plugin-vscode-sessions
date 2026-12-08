@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdir, mkdtemp, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
@@ -7,7 +7,6 @@ import test from 'node:test';
 import { readProfileOperation } from '../profile-service.mjs';
 
 test('search finds saved messages and file links without requiring an importable folder', async t => {
-  const { rm } = await import('node:fs/promises');
   const profile = await mkdtemp(path.join(tmpdir(), 'bb-profile-search-'));
   t.after(() => rm(profile, { recursive: true, force: true }));
   const workspace = path.join(profile, 'User', 'workspaceStorage', 'a'.repeat(32));
@@ -40,6 +39,7 @@ test('search finds saved messages and file links without requiring an importable
   }
   assert.equal((await search('missing text')).total, 0);
   const result = await search('результат проверки');
+  assert.deepEqual(result, JSON.parse(JSON.stringify(result)));
   const { sessionId, cwd } = result.matches[0].session;
   assert.equal(cwd, '');
   const history = await readProfileOperation(profile, { operation: 'history', sessionId });

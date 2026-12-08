@@ -52,7 +52,15 @@ async function loadRecord(record, allowMissingFolder = false) {
 }
 
 function sessionSummary({ cwd, sessionId, title, updatedAt, createdAt, modelId, active, responseState }) {
-  return { cwd, sessionId, title, updatedAt, _meta: { createdAt, modelId, active, responseState } };
+  return {
+    cwd, sessionId, title, updatedAt: updatedAt ?? null,
+    _meta: {
+      active,
+      ...(createdAt !== undefined ? { createdAt } : {}),
+      ...(typeof modelId === 'string' ? { modelId } : {}),
+      ...(typeof responseState === 'number' && Number.isFinite(responseState) ? { responseState } : {}),
+    },
+  };
 }
 
 function findExcerpt(data, query) {
