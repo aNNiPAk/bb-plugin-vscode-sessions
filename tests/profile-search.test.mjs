@@ -24,7 +24,8 @@ test('search finds saved messages and file links without requiring an importable
   }));
   await writeFile(path.join(empty, 'no-folder.json'), JSON.stringify({
     sessionId: 'no-folder', requests: [{
-      ...request('Чат без папки', [{ value: 'Результат проверки' }]),
+      ...request('Чат без папки', [{ value: 'Результат проверки' }, { kind: 'future-format' }]),
+      modelState: { value: 2 },
       variableData: { variables: [{ kind: 'image', value: 'fixture-only' }] },
     }],
   }));
@@ -46,7 +47,8 @@ test('search finds saved messages and file links without requiring an importable
   const { sessionId, cwd } = result.matches[0].session;
   assert.equal(cwd, '');
   const history = await readProfileOperation(profile, { operation: 'history', sessionId });
-  assert.equal(history.events.at(-1).text, 'Результат проверки');
+  assert.equal(history.events[1].text, 'Результат проверки');
+  assert.match(history.events.at(-1).text, /Unsupported response parts omitted: 1/);
   await assert.rejects(readProfileOperation(profile, { operation: 'importSnapshot', sessionId }), /no saved project folder/);
   const destination = 'R:\\selected-project';
   assert.deepEqual(await readProfileOperation(profile, { operation: 'validateAssignment', sessionIds: [sessionId] }), { ok: true });

@@ -157,7 +157,6 @@ export async function readProfileOperation(profileDir, request) {
     throw Error('Saved session changed during reading; retry');
   }
   const snapshot = projectSavedSession(record.data, timeline, { workspaceDir: record.cwd });
-  if (snapshot.unsupported.length) throw Error('Saved session contains unsupported data: ' + snapshot.unsupported.join(', '));
   if (request.operation === 'history') return { events: snapshot.events, pending: snapshot.pending };
   return { events: snapshot.events, pending: snapshot.pending, cwd: record.cwd || request.destination, title: record.title };
 }
