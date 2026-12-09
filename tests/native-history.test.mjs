@@ -55,3 +55,24 @@ test('a single reply stays visible and a tool-only turn has no synthetic reply',
   const tools = turnDeltas({ ...turn, events: [{ kind: 'tool_call', title: 'Search', toolId: 'search' }] });
   assert.equal(tools.find(delta => delta.kind === 'item.close')?.item.type, 'tool');
 });
+
+test('import warning reports the type and count of each unsupported block', () => {
+  const saved = projectSavedSession({ sessionId: 'unsupported-fixture', requests: [{
+    requestId: 'request', message: { text: 'Open the history' }, response: [
+      { kind: 'futureCard', content: 'Do not include this payload' },
+      { kind: 'markdownContent', content: { value: 'The available answer.' } },
+      { kind: 'inlineReference', inlineReference: { scheme: 'untitled', path: '/draft' } },
+      { kind: 'futureCard' },
+      { kind: 'undoStop' },
+      null,
+    ],
+  }] });
+  const items = turnDeltas(savedTurns(saved.events)[0]).filter(delta => delta.kind === 'item.close').map(delta => delta.item);
+  assert.equal(items.find(item => item.type === 'agentMessage').text, 'The available answer.');
+  const warning = items.find(item => item.type === 'tool' && item.tool === 'Partial VS Code history');
+  assert.match(warning.result, /Unsupported response parts omitted: 4\./);
+  assert.match(warning.result, /- futureCard: 2/);
+  assert.match(warning.result, /- inlineReference: 1/);
+  assert.match(warning.result, /- \(unknown type\): 1/);
+  assert.doesNotMatch(warning.result, /undoStop|Do not include this payload/);
+});
