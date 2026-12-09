@@ -1,11 +1,11 @@
 import { spawn } from 'node:child_process';
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { dirname, isAbsolute, join, win32 } from 'node:path';
 import { hostname } from 'node:os';
 import { type BbPluginApi, type PluginServerBridgeHost } from '@get-bb/plugin-sdk';
 import { contract } from './contract.js';
 import { profileErrorCode, readProfileOperation } from './profile-service.mjs';
-import { hash, historyArchive, modelId, providerId, savedTurns, turnDeltas } from './native-history.js';
+import { hash, historyArchive, modelId, providerId, savedTurns, turnDeltas, type SavedTurn } from './native-history.js';
 
 type Binding = { sessionId: string; cwd: string; threadId: string; deletedAt: number | null };
 const delay = (ms: number) => new Promise(resolve => setTimeout(resolve, ms));
@@ -151,6 +151,23 @@ export default function register(bb: BbPluginApi) {
   let bridgeHost: PluginServerBridgeHost | undefined;
   const active = new Map<string, AbortController>();
   const syncing = new Set<string>();
+  const replays = new Map<string, { token: string; turn: SavedTurn; admitted: boolean }>();
+  const replayPrefix = 'vscode-sessions:history:';
+  bb.experimental_hooks.on('message.dispatch', context => {
+    if (context.thread.providerId !== providerId) return { action: 'proceed' };
+    const replay = replays.get(context.thread.id);
+    if (context.originPluginId === bb.pluginId || context.experimental_submission?.pluginId === bb.pluginId) {
+      if (!replay || context.experimental_submission?.data !== replay.token ||
+          context.input.blocks.length !== 2 || context.input.blocks[0].type !== 'text' ||
+          context.input.blocks[0].text !== replay.turn.text) {
+        return { action: 'reject', message: 'This VS Code history replay is no longer active.' };
+      }
+      replay.admitted = true;
+    } else if (replay) {
+      return { action: 'reject', message: 'VS Code history is being synchronized. Try sending again shortly.' };
+    }
+    return { action: 'proceed' };
+  });
   let disposed = false;
   let serial = Promise.resolve();
   function serialize<T>(task: () => Promise<T>) {
@@ -183,9 +200,24 @@ export default function register(bb: BbPluginApi) {
         if (stored.has(turn.id)) continue;
         const thread = await getThread(binding.threadId);
         if (!thread || thread.status !== 'idle' || thread.providerId !== providerId || disposed) break;
-        bridgeHost.emit(binding.threadId, turnDeltas(turn));
+        if (turn.text.trim()) {
+          const replay = { token: replayPrefix + randomUUID(), turn, admitted: false };
+          replays.set(binding.threadId, replay);
+          const result = await bb.sdk.threads.send({
+            threadId: binding.threadId, mode: 'start',
+            input: [{ type: 'text', text: turn.text, mentions: [] },
+              { type: 'text', text: replay.token, mentions: [], visibility: 'agent-only' }],
+            originPluginId: bb.pluginId, pluginSubmission: { pluginId: bb.pluginId, data: replay.token },
+          });
+          if (result.delivery === 'queued') {
+            await bb.sdk.threads.queuedMessages.delete({ threadId: binding.threadId, queuedMessageId: result.queuedMessage.id });
+            throw new Error('BB queued the history replay. Retry synchronization when the chat is idle.');
+          }
+        } else {
+          bridgeHost.emit(binding.threadId, turnDeltas(turn));
+        }
         let persisted = false;
-        for (let attempt = 0; attempt < 20 && !disposed; attempt++) {
+        for (let attempt = 0; attempt < 100 && !disposed; attempt++) {
           if (await bb.sdk.threads.events.list({ threadId: binding.threadId, types: ['turn/completed'], order: 'desc', limit: 1 })
             .then(rows => (rows[0]?.data as { providerCheckpointId?: string } | undefined)?.providerCheckpointId === turn.id)) {
             persisted = true;
@@ -193,11 +225,15 @@ export default function register(bb: BbPluginApi) {
           }
           await delay(100);
         }
+        replays.delete(binding.threadId);
         if (!persisted) throw new Error('BB did not confirm the synchronized VS Code turn.');
         count++;
       }
       return count;
-    } finally { syncing.delete(binding.threadId); }
+    } finally {
+      replays.delete(binding.threadId);
+      syncing.delete(binding.threadId);
+    }
   }
   bb.providers.register({
     id: providerId,
@@ -222,6 +258,20 @@ export default function register(bb: BbPluginApi) {
           return { providerThreadId };
         },
         async turnStart({ threadId, providerThreadId, input, clientRequestId }) {
+          const replay = replays.get(threadId);
+          // A replay arriving late must never be forwarded to the live editor.
+          const marker = input.find(item => item.type === 'text' && item.visibility === 'agent-only' && item.text.startsWith(replayPrefix));
+          if (marker) {
+            if (!replay?.admitted || marker.type !== 'text' || marker.text !== replay.token ||
+                input.length !== 2 || input[0].type !== 'text' || input[0].text !== replay.turn.text) {
+              throw new Error('This VS Code history replay is no longer active.');
+            }
+            replay.admitted = false;
+            setTimeout(() => {
+              if (!disposed) host.emit(threadId, turnDeltas(replay.turn, clientRequestId));
+            }, 0);
+            return;
+          }
           if (active.has(threadId) || syncing.has(threadId)) throw new Error('VS Code synchronization is in progress. Try again.');
           if (input.some(item => item.type !== 'text' || item.mentions?.length)) throw new Error('This bridge currently sends plain text prompts.');
           const text = input.flatMap(item => item.type === 'text' ? [item.text] : []).join('\n').trim();
