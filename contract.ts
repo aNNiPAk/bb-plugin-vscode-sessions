@@ -28,6 +28,19 @@ const events = z.array(z.object({
 export type SessionEvent = z.infer<typeof events>[number];
 
 export const contract = defineRpcContract({
+  nativeBindings: {
+    input: z.object({}),
+    output: z.object({ bindings: z.array(z.object({ sessionId, cwd: z.string(), threadId: z.string(), deletedAt: z.number().nullable() })) }),
+  },
+  nativeImport: {
+    input: z.object({ sessionId, reimport: z.boolean().optional(), projectId: z.string().min(1).optional(), sectionId: z.string().min(1).optional() }),
+    output: z.object({ threadId: z.string(), cwd: z.string(), created: z.boolean() }),
+  },
+  nativeSyncStatus: {
+    input: z.object({}),
+    output: z.object({ enabled: z.boolean(), running: z.boolean(), lastChecked: z.string().nullable(), error: z.string().nullable(),
+      chats: z.array(z.object({ sessionId, title: z.string(), synced: z.number(), error: z.string().nullable() })) }),
+  },
   folderConfig: { input: z.object({}), output: z.object({ folders: z.array(z.string()) }) },
   setFolderConfig: { input: z.object({ cwd: z.string().min(1), enabled: z.boolean() }), output: z.object({ folders: z.array(z.string()) }) },
   folderCandidates: { input: z.object({}), output: z.object({ sessions: z.array(session) }) },

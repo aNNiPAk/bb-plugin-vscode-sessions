@@ -97,11 +97,8 @@ function Catalog() {
     });
     const refresh = async () => {
       try {
-        const response = await fetch('/api/v1/threads/vscode-sync-status');
-        if (response.ok) {
-          const next = await response.json();
-          if (!stopped) setSyncStatus(next);
-        }
+        const next = await rpcRef.current.call('nativeSyncStatus', {});
+        if (!stopped) setSyncStatus(next);
       } catch {
         if (!stopped) setSyncStatus(undefined);
       }
@@ -166,24 +163,12 @@ function Catalog() {
     setSelected(session);
     setPrompt('');
   });
-  async function importOne(session: Session, reimport = false) {
-    const response = await fetch('/api/v1/threads/import-vscode-session', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ sessionId: session.sessionId, ...(reimport ? { reimport: true } : {}) }),
-    });
-    const result = await response.json().catch(() => null);
-    if (response.status === 404) {
-      throw new Error('В запущенном BB недоступен API импорта (HTTP 404). Нужен патч для этой версии BB.');
-    }
-    if (!response.ok || typeof result?.threadId !== 'string') {
-      throw new Error(result?.message ?? 'VS Code import requires the patched BB server.');
-    }
-    const threadId: string = result.threadId;
-    setBindings(previous => new Map(previous).set(bindingKey(session), {
-      cwd: session.cwd, sessionId: session.sessionId, threadId, deletedAt: null,
+  async function importOne(session: Session, reimport = false, destination?: { projectId: string; sectionId: string }) {
+    const result = await rpc.call('nativeImport', { sessionId: session.sessionId, reimport, ...destination });
+    setBindings(previous => new Map(previous).set(bindingKey({ ...session, cwd: result.cwd }), {
+      cwd: result.cwd, sessionId: session.sessionId, threadId: result.threadId, deletedAt: null,
     }));
-    return { threadId, created: response.status === 201 };
+    return result;
   }
   async function bbRequest<T>(route: string, init?: RequestInit): Promise<T> {
     const response = await fetch('/api/v1/' + route, init);
@@ -230,15 +215,7 @@ function Catalog() {
     if (assigned.length) await rpc.call('assignImport', { sessionIds: assigned.map(item => item.sessionId), cwd: workspace.path });
     for (const session of assigned) {
       try {
-        const { threadId } = await importOne({ ...session, cwd: workspace.path });
-        const route = 'threads/' + encodeURIComponent(threadId);
-        const thread = await bbRequest<{ projectId: string; environmentId: string }>(route);
-        if (thread.projectId !== workspace.projectId || thread.environmentId !== workspace.id) {
-          throw new Error('BB вернул чат из другой рабочей папки.');
-        }
-        const updated = await bbRequest<{ sectionId: string }>(route, { method: 'PATCH', headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ sectionId: destinationSection }) });
-        if (updated.sectionId !== destinationSection) throw new Error('BB не подтвердил выбранный раздел.');
+        await importOne({ ...session, cwd: workspace.path }, false, { projectId: workspace.projectId, sectionId: destinationSection });
         completed++;
         toggleUnassigned(session.sessionId, false);
       } catch (cause) {
@@ -259,7 +236,10 @@ function Catalog() {
   function sessionAction(session: Session, disabled = false) {
     const binding = bindings.get(bindingKey(session));
     if (binding && binding.deletedAt == null) {
-      return <button className={button} onClick={() => navigate.toThread(binding.threadId)}>Открыть в BB</button>;
+      return <span className="inline-flex flex-wrap gap-2">
+        <button className={button} onClick={() => navigate.toThread(binding.threadId)}>Открыть в BB</button>
+        <button className={button} disabled={busy || disabled} onClick={() => void run(async () => { await importOne(session); })}>Синхронизировать</button>
+      </span>;
     }
     return <button className={button} disabled={busy || disabled} onClick={() => void importSession(session, !!binding)}>
       {binding ? 'Импортировать снова' : 'Импортировать'}
@@ -316,14 +296,8 @@ function Catalog() {
     setCatalogUpdatedAt(new Date().toISOString());
     setBindingsReady(false);
     setBindingsMessage('');
-    const response = await fetch('/api/v1/vscode-session-bindings').catch(() => undefined);
-    if (response?.ok) {
-      const body = await response.json().catch(() => null);
-      if (!Array.isArray(body?.bindings)) {
-        setBindingsMessage('BB вернул список привязок в неизвестном формате.');
-        return;
-      }
-      const rows: Binding[] = body.bindings;
+    try {
+      const { bindings: rows } = await rpc.call('nativeBindings', {});
       const next = new Map<string, Binding>();
       for (const row of rows) {
         if (!row.cwd || !row.sessionId) continue;
@@ -332,11 +306,8 @@ function Catalog() {
       }
       setBindings(next);
       setBindingsReady(true);
-    } else if (response?.status === 404) {
-      setBindingsMessage('BB не нашёл API привязок (HTTP 404). Проверьте патч импорта для запущенной версии BB.');
-    } else {
-      setBindingsMessage(response ? 'BB не вернул список привязок (HTTP ' + response.status + ').' :
-        'Сервер BB недоступен. Проверьте подключение и обновите каталог.');
+    } catch (error) {
+      setBindingsMessage(error instanceof Error ? error.message : 'BB не вернул список привязок.');
     }
   }
   const importGroup = (group: Session[], retryOnly = false) => run(async () => {

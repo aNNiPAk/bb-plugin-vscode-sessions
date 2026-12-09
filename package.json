@@ -1,10 +1,10 @@
 {
   "name": "bb-plugin-vscode-sessions",
-  "version": "0.2.7",
+  "version": "0.2.8",
   "type": "module",
   "engines": {
     "bb": ">=0.49.0",
-    "bbPluginSdk": ">=0.6.132"
+    "bbPluginSdk": ">=0.6.240"
   },
   "bb": {
     "name": "VS Code Sessions",
@@ -19,7 +19,7 @@
     "zod": "4.6.7"
   },
   "devDependencies": {
-    "@get-bb/plugin-sdk": "0.6.157",
+    "@get-bb/plugin-sdk": "0.6.240",
     "react": "19.3.1"
   }
 }

@@ -1,9 +1,15 @@
 import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { dirname, isAbsolute, join, win32 } from 'node:path';
-import { type BbPluginApi } from '@get-bb/plugin-sdk';
+import { hostname } from 'node:os';
+import { type BbPluginApi, type PluginServerBridgeHost } from '@get-bb/plugin-sdk';
 import { contract } from './contract.js';
 import { profileErrorCode, readProfileOperation } from './profile-service.mjs';
+import { hash, historyArchive, modelId, providerId, savedTurns, turnDeltas } from './native-history.js';
+
+type Binding = { sessionId: string; cwd: string; threadId: string; deletedAt: number | null };
+const delay = (ms: number) => new Promise(resolve => setTimeout(resolve, ms));
+const httpStatus = (error: unknown) => (error as { status?: number } | null)?.status;
 
 export default function register(bb: BbPluginApi) {
   const settings = bb.settings.define({
@@ -16,6 +22,7 @@ export default function register(bb: BbPluginApi) {
     autoSync: { type: 'boolean', label: 'Automatically sync imported chats', default: false },
     folderRules: { type: 'string', label: 'Folder import rules by profile', default: '{}' },
     importAssignments: { type: 'string', label: 'Manual import destinations by profile', default: '{}' },
+    nativeBindings: { type: 'string', label: 'Imported BB chats by VS Code profile', default: '{}' },
   });
   let running = 0;
   const prepared = new Map<string, number>();
@@ -71,7 +78,7 @@ export default function register(bb: BbPluginApi) {
       throw new Error(messages[code] || 'Saved VS Code profile could not be read. Check the vscode-sessions plugin log for details.');
     }
   }
-  async function request(operation: string, payload: object): Promise<unknown> {
+  async function request(operation: string, payload: object, signal?: AbortSignal): Promise<unknown> {
     if (running >= 2) throw new Error('Both VS Code session connections are busy. Try again.');
     running++;
     try {
@@ -83,7 +90,7 @@ export default function register(bb: BbPluginApi) {
       return await new Promise((resolve, reject) => {
         const args = [client, relay, pipe, workspace];
         const child = spawn(node, args, {
-          stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true,
+          stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true, signal,
         });
         const timeout = setTimeout(() => child.kill(), 100000);
         let output = '';
@@ -123,6 +130,239 @@ export default function register(bb: BbPluginApi) {
   }
 
   const pathKey = (value: string) => win32.normalize(value).replace(/\\+$/, '').toLowerCase();
+  const profileKey = (profile: string) => pathKey(profile || join(process.env.APPDATA || '', 'Code - Insiders'));
+  async function bindings() {
+    const { nativeBindings, profile } = await settings.get();
+    const key = profileKey(profile);
+    const profiles: Record<string, Record<string, Binding>> = JSON.parse(nativeBindings || '{}');
+    return { profiles, key, chats: profiles[key] ?? {} };
+  }
+  async function getThread(threadId: string) {
+    try {
+      const thread = await bb.sdk.threads.get({ threadId });
+      return thread.deletedAt == null ? thread : null;
+    }
+    catch (error) { if (httpStatus(error) === 404) return null; throw error; }
+  }
+  async function snapshot(sessionId: string) {
+    const destination = (await assignments()).chats[sessionId];
+    return contract.importSnapshot.output.parse(await readProfile('importSnapshot', { sessionId, destination }));
+  }
+  let bridgeHost: PluginServerBridgeHost | undefined;
+  const active = new Map<string, AbortController>();
+  const syncing = new Set<string>();
+  let disposed = false;
+  let serial = Promise.resolve();
+  function serialize<T>(task: () => Promise<T>) {
+    const result = serial.then(task);
+    serial = result.then(() => {}, () => {});
+    return result;
+  }
+  async function completedTurns(threadId: string) {
+    const completed = new Set<string>();
+    let afterSeq: number | undefined;
+    for (;;) {
+      const page = await bb.sdk.threads.events.list({ threadId, types: ['turn/completed'], afterSeq, limit: 100 });
+      for (const row of page) {
+        const checkpoint = (row.data as { providerCheckpointId?: string }).providerCheckpointId;
+        if (checkpoint) completed.add(checkpoint);
+      }
+      if (page.length < 100) return completed;
+      afterSeq = page.at(-1)!.seq;
+    }
+  }
+  async function append(binding: Binding, imported?: Awaited<ReturnType<typeof snapshot>>) {
+    if (!bridgeHost || disposed || active.has(binding.threadId) || syncing.has(binding.threadId)) return 0;
+    syncing.add(binding.threadId);
+    try {
+      const source = imported ?? await snapshot(binding.sessionId);
+      if (source.pending) return 0;
+      const stored = await completedTurns(binding.threadId);
+      let count = 0;
+      for (const turn of savedTurns(source.events)) {
+        if (stored.has(turn.id)) continue;
+        const thread = await getThread(binding.threadId);
+        if (!thread || thread.status !== 'idle' || thread.providerId !== providerId || disposed) break;
+        bridgeHost.emit(binding.threadId, turnDeltas(turn));
+        let persisted = false;
+        for (let attempt = 0; attempt < 20 && !disposed; attempt++) {
+          if (await bb.sdk.threads.events.list({ threadId: binding.threadId, types: ['turn/completed'], order: 'desc', limit: 1 })
+            .then(rows => (rows[0]?.data as { providerCheckpointId?: string } | undefined)?.providerCheckpointId === turn.id)) {
+            persisted = true;
+            break;
+          }
+          await delay(100);
+        }
+        if (!persisted) throw new Error('BB did not confirm the synchronized VS Code turn.');
+        count++;
+      }
+      return count;
+    } finally { syncing.delete(binding.threadId); }
+  }
+  bb.providers.register({
+    id: providerId,
+    displayName: 'VS Code Local Sessions',
+    experimental_placement: 'server',
+    completedTurnDisplay: 'flat',
+    capabilities: {
+      supportsServiceTier: false, supportsNativeUserQuestion: false, fork: 'none',
+      supportsManualCompaction: false, supportsThreadArchive: false, supportsThreadRename: false,
+      permissionModes: ['accept-edits'], reasoningLevels: ['none'],
+    },
+    composerActions: [],
+    models: { fallback: [{ id: modelId, displayName: 'VS Code selected model', description: 'Uses the model selected in VS Code',
+      supportedReasoningEfforts: [{ reasoningEffort: 'none', description: 'Managed by VS Code' }],
+      defaultReasoningEffort: 'none', isDefault: true }] },
+    experimental_serverBridge(host) {
+      bridgeHost = host;
+      return {
+        async threadStart() { throw new Error('Import a saved VS Code chat from the VS Code Sessions panel first.'); },
+        async threadResume({ providerThreadId }) {
+          if (!/^vscode-chat-session:\/\/local\/[a-zA-Z0-9_-]+$/.test(providerThreadId)) throw new Error('Invalid VS Code session identity.');
+          return { providerThreadId };
+        },
+        async turnStart({ threadId, providerThreadId, input, clientRequestId }) {
+          if (active.has(threadId) || syncing.has(threadId)) throw new Error('VS Code synchronization is in progress. Try again.');
+          if (input.some(item => item.type !== 'text' || item.mentions?.length)) throw new Error('This bridge currently sends plain text prompts.');
+          const text = input.flatMap(item => item.type === 'text' ? [item.text] : []).join('\n').trim();
+          if (!text || text.length > 8192) throw new Error('Enter a text prompt of up to 8192 characters.');
+          const controller = new AbortController();
+          active.set(threadId, controller);
+          try {
+            const binding = (await bindings()).chats[providerThreadId];
+            const { workspace } = await settings.get();
+            if (!binding || binding.threadId !== threadId || pathKey(binding.cwd) !== pathKey(workspace)) {
+              throw new Error('Open the matching workspace in the Local ACP bridge before sending a prompt.');
+            }
+            const before = await snapshot(providerThreadId);
+            if (before.pending) throw new Error('Wait for the current VS Code response to finish.');
+            const known = new Set(savedTurns(before.events).map(turn => turn.id));
+            const persisted = await completedTurns(threadId);
+            if ([...known].some(id => !persisted.has(id))) throw new Error('Sync the new VS Code messages before continuing in BB.');
+            void (async () => {
+              await delay(0);
+              try {
+                if (controller.signal.aborted) throw new Error('Stopped in BB.');
+                await request('continue', { sessionId: providerThreadId, text }, controller.signal);
+                for (let attempt = 0; attempt < 30 && !controller.signal.aborted; attempt++) {
+                  const after = await snapshot(providerThreadId);
+                  const newTurns = savedTurns(after.events).filter(turn => !known.has(turn.id));
+                  if (!after.pending && newTurns.length === 1 && newTurns[0].text.trim() === text) {
+                    if (!disposed) host.emit(threadId, turnDeltas(newTurns[0], clientRequestId));
+                    return;
+                  }
+                  await delay(250);
+                }
+                throw new Error('Could not match the saved VS Code reply. Refresh the imported chat to recover its history.');
+              } catch (error) {
+                const id = 'bb-' + clientRequestId;
+                if (!disposed) host.emit(threadId, [
+                  { kind: 'turn.open', providerTurnId: id },
+                  { kind: 'input.accepted', clientRequestId, providerTurnId: id },
+                  { kind: 'turn.boundary', providerTurnId: id, status: controller.signal.aborted ? 'interrupted' : 'failed' },
+                ]);
+                bb.log.warn('[vscode-sessions] Local ACP turn was not confirmed: ' + (error instanceof Error ? error.message : 'unknown error'));
+              } finally { active.delete(threadId); }
+            })();
+          } catch (error) { active.delete(threadId); throw error; }
+        },
+        async threadStop({ threadId }) { active.get(threadId)?.abort(); return {}; },
+      };
+    },
+  });
+  async function importNative({ sessionId, reimport, projectId, sectionId }: {
+    sessionId: string; reimport?: boolean; projectId?: string; sectionId?: string;
+  }) {
+    if (!bridgeHost) throw new Error('This BB build has no server-side provider bridge.');
+    const { profiles, key, chats } = await bindings();
+    const previous = chats[sessionId];
+    if (previous && await getThread(previous.threadId)) {
+      await append(previous);
+      return { threadId: previous.threadId, cwd: previous.cwd, created: false };
+    }
+    if (previous && !reimport) throw new Error('This chat was deleted in BB. Use Import again to restore it.');
+    const source = await snapshot(sessionId);
+    if (source.pending || !savedTurns(source.events).length) throw new Error('Wait until VS Code saves a completed turn.');
+    const cwd = source.cwd;
+    if (!projectId) {
+      const configured = await bb.sdk.projects.list();
+      const local = (await bb.sdk.hosts.list({ type: 'persistent' }))
+        .filter(host => host.name.toLowerCase() === hostname().toLowerCase());
+      const localIds = new Set(local.map(host => host.id));
+      const ready = await bb.sdk.environments.list({ path: cwd, status: 'ready', limit: 100 });
+      const projects = new Set(ready.filter(row => row.path && pathKey(row.path) === pathKey(cwd)
+        && (!localIds.size || localIds.has(row.hostId))).map(row => row.projectId));
+      for (const project of configured) {
+        if (project.sources.some(source => localIds.has(source.hostId) && pathKey(source.path) === pathKey(cwd))) projects.add(project.id);
+      }
+      if (!projects.size && pathKey(cwd) === pathKey(win32.parse(cwd).root)) {
+        await ensureWorkspace(cwd);
+        for (const row of await bb.sdk.environments.list({ path: cwd, status: 'ready', limit: 100 })) {
+          if (row.path && pathKey(row.path) === pathKey(cwd) && (!localIds.size || localIds.has(row.hostId))) projects.add(row.projectId);
+        }
+      }
+      if (!projects.size && local.length === 1) {
+        const project = await bb.sdk.projects.create({
+          name: win32.basename(cwd), source: { type: 'local_path', path: cwd, hostId: local[0].id },
+        });
+        projects.add(project.id);
+      }
+      if (projects.size !== 1) throw new Error('Select a unique BB project for this workspace.');
+      [projectId] = projects;
+    }
+    const project = await bb.sdk.projects.get({ projectId });
+    if (!sectionId) {
+      const name = 'VS Code · ' + cwd;
+      const sections = await bb.sdk.threadSections.list();
+      sectionId = (sections.find(section => section.name === name) ?? await bb.sdk.threadSections.create({ name })).id;
+    }
+    const threadId = 'vscode-import-' + hash(key + '\0' + sessionId + '\0' + (previous?.threadId ?? '')).slice(0, 40);
+    const existing = await getThread(threadId);
+    if (!existing) {
+      const file = historyArchive({ threadId, sessionId, title: source.title, projectId, projectName: project.name });
+      await bb.sdk.threads.experimental_import({ file: new Uint8Array(file) });
+    } else if (existing.providerId !== providerId || existing.projectId !== projectId) {
+      throw new Error('The saved import belongs to another BB project.');
+    }
+    await bb.sdk.threads.update({ threadId, sectionId, model: modelId, reasoningLevel: 'none' });
+    chats[sessionId] = { sessionId, cwd, threadId, deletedAt: null };
+    profiles[key] = chats;
+    await settings.experimental_set({ nativeBindings: JSON.stringify(profiles) });
+    await append(chats[sessionId], source);
+    return { threadId, cwd, created: !existing };
+  }
+  const syncStatus: { running: boolean; lastChecked: string | null; error: string | null;
+    chats: Array<{ sessionId: string; title: string; synced: number; error: string | null }> } =
+    { running: false, lastChecked: null, error: null, chats: [] };
+  async function sync() {
+    if (disposed || syncStatus.running || !bridgeHost) return;
+    syncStatus.running = true;
+    try {
+      if (!(await settings.get()).autoSync) return;
+      syncStatus.error = null;
+      syncStatus.chats = [];
+      for (const binding of Object.values((await bindings()).chats)) {
+        if (disposed) break;
+        try {
+          const thread = await getThread(binding.threadId);
+          if (thread?.providerId === providerId) {
+            syncStatus.chats.push({ sessionId: binding.sessionId, title: thread.title ?? 'VS Code', synced: await append(binding), error: null });
+          }
+        } catch (error) {
+          syncStatus.chats.push({ sessionId: binding.sessionId, title: 'VS Code', synced: 0,
+            error: error instanceof Error ? error.message : 'Synchronization failed.' });
+        }
+      }
+      syncStatus.lastChecked = new Date().toISOString();
+    } catch (error) { syncStatus.error = error instanceof Error ? error.message : 'Synchronization failed.'; }
+    finally { syncStatus.running = false; }
+  }
+  const timer = setInterval(() => void sync(), 15000);
+  bb.onDispose(() => {
+    disposed = true;
+    clearInterval(timer);
+    for (const controller of active.values()) controller.abort();
+  });
   async function assignments() {
     const { profile, importAssignments } = await settings.get();
     const key = pathKey(profile || join(process.env.APPDATA || '', 'Code - Insiders'));
@@ -153,6 +393,16 @@ export default function register(bb: BbPluginApi) {
   let savingRules = Promise.resolve();
   let savingAssignments = Promise.resolve();
   bb.rpc.register(contract, {
+    async nativeBindings() {
+      const rows = [];
+      for (const binding of Object.values((await bindings()).chats)) {
+        const live = await getThread(binding.threadId);
+        rows.push({ ...binding, deletedAt: live ? null : Date.now() });
+      }
+      return { bindings: rows };
+    },
+    async nativeImport(input) { return serialize(() => importNative(input)); },
+    async nativeSyncStatus() { return { ...syncStatus, enabled: (await settings.get()).autoSync }; },
     async folderConfig() { return { folders: Object.keys((await rules()).folders) }; },
     async setFolderConfig({ cwd, enabled }) {
       const save = savingRules.then(async () => {
