@@ -239,7 +239,7 @@ export default function register(bb: BbPluginApi) {
     id: providerId,
     displayName: 'VS Code Local Sessions',
     experimental_placement: 'server',
-    completedTurnDisplay: 'flat',
+    completedTurnDisplay: 'collapse',
     capabilities: {
       supportsServiceTier: false, supportsNativeUserQuestion: false, fork: 'none',
       supportsManualCompaction: false, supportsThreadArchive: false, supportsThreadRename: false,

@@ -24,6 +24,9 @@ export function savedTurns(events: SessionEvent[]) {
 
 function items(turn: SavedTurn) {
   const result = [];
+  // The profile reader joins adjacent text chunks. When tools interrupt the
+  // text, the last nonempty block is the best available final-answer boundary.
+  const finalAnswer = turn.events.findLastIndex(event => event.kind === 'agent_message_chunk' && event.text?.trim());
   const tools = new Map<string, { tool: string; status: string | null }>();
   for (const event of turn.events) {
     if ((event.kind === 'tool_call' || event.kind === 'tool_call_update') && event.toolId) {
@@ -34,8 +37,9 @@ function items(turn: SavedTurn) {
   const emitted = new Set<string>();
   for (const [index, event] of turn.events.entries()) {
     const id = 'vs-item-' + hash(turn.id + ':' + index);
-    if (event.kind === 'agent_message_chunk' && event.text) {
-      result.push({ type: 'agentMessage' as const, id, text: event.text });
+    if (event.kind === 'agent_message_chunk' && event.text?.trim()) {
+      if (index === finalAnswer) result.push({ type: 'agentMessage' as const, id, text: event.text });
+      else result.push({ type: 'reasoning' as const, id, summary: [event.text], content: [] });
     } else if (event.kind === 'file_change' && event.changes?.length) {
       result.push({ type: 'fileChange' as const, id, changes: event.changes });
     } else if (event.toolId && tools.has(event.toolId) && !emitted.has(event.toolId)) {
