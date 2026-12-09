@@ -121,6 +121,10 @@ function Catalog() {
           if (!stopped) {
             setEvents(history.events);
             setPendingReply(history.pending);
+            setSessions(previous => previous.map(session =>
+              session.sessionId === selected.sessionId && session._meta?.active !== history.pending
+                ? { ...session, _meta: { ...session._meta, active: history.pending } }
+                : session));
           }
         }, () => {
           // Keep the last coherent snapshot until the next successful read.
@@ -169,6 +173,9 @@ function Catalog() {
       body: JSON.stringify({ sessionId: session.sessionId, ...(reimport ? { reimport: true } : {}) }),
     });
     const result = await response.json().catch(() => null);
+    if (response.status === 404) {
+      throw new Error('В запущенном BB недоступен API импорта (HTTP 404). Нужен патч для этой версии BB.');
+    }
     if (!response.ok || typeof result?.threadId !== 'string') {
       throw new Error(result?.message ?? 'VS Code import requires the patched BB server.');
     }
@@ -567,7 +574,7 @@ function Catalog() {
               </th>
               <td className="px-3 py-2 text-muted-foreground">{session.updatedAt ? <time dateTime={session.updatedAt}>{new Date(session.updatedAt).toLocaleDateString()}</time> : '—'}</td>
               {bindingsReady && <td className="px-3 py-2">{status}</td>}
-              <td className="px-3 py-2">{session._meta?.active ? 'Ответ сохраняется' : sessionAction(session)}</td>
+              <td className="px-3 py-2">{session._meta?.active ? 'Ожидает сохранения в VS Code' : sessionAction(session)}</td>
             </tr>;
           })}</tbody>
         </table>
