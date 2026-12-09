@@ -80,7 +80,8 @@ export function profileErrorCode(error) {
     : /unsupported attachment/i.test(message) ? 'UNSUPPORTED_ATTACHMENT'
       : /file changes|file operation|file baseline|saved edit|editing timeline|editing session/i.test(message) ? 'UNSUPPORTED_EDITS'
         : /same VS Code session appears/i.test(message) ? 'DUPLICATE_SESSION'
-          : /unsupported data|failed or cancelled response|too large to import|too many events/i.test(message) ? 'UNSUPPORTED_HISTORY' : 'PROFILE_READ_FAILED';
+          : /^Saved profile file exceeds the \d+ MiB read limit/.test(message) ? 'PROFILE_SIZE_LIMIT'
+            : /unsupported data|failed or cancelled response|too large to import|too many events/i.test(message) ? 'UNSUPPORTED_HISTORY' : 'PROFILE_READ_FAILED';
 }
 
 export async function readProfileOperation(profileDir, request) {

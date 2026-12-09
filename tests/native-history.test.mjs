@@ -76,3 +76,43 @@ test('import warning reports the type and count of each unsupported block', () =
   assert.match(warning.result, /- \(unknown type\): 1/);
   assert.doesNotMatch(warning.result, /undoStop|Do not include this payload/);
 });
+
+test('workspace symbols retain their labels and source ranges inline', () => {
+  const uri = { scheme: 'file', path: '/R:/project/Calc Data.pas' };
+  const location = { uri, range: { startLineNumber: 23, endLineNumber: 27 } };
+  const saved = projectSavedSession({ sessionId: 'symbol-fixture', requests: [{
+    requestId: 'request', message: { text: 'Show the declaration' }, response: [
+      { kind: 'markdownContent', content: { value: 'See ' } },
+      { kind: 'inlineReference', inlineReference: { name: 'CalcWaitDuration', kind: 7, location } },
+      { kind: 'markdownContent', content: { value: ' and ' } },
+      { kind: 'inlineReference', name: 'source', inlineReference: location },
+      { kind: 'markdownContent', content: { value: ' or ' } },
+      { kind: 'inlineReference', name: 'RemoteSymbol', inlineReference: { scheme: 'vscode-remote', path: '/home/demo.ts' } },
+      { kind: 'markdownContent', content: { value: '.' } },
+    ],
+  }] });
+  assert.equal(saved.events.length, 2);
+  assert.equal(saved.events[1].text, 'See [CalcWaitDuration:23](<file:///R:/project/Calc%20Data.pas#L23-L27>) and ' +
+    '[source:23](<file:///R:/project/Calc%20Data.pas#L23-L27>) or RemoteSymbol.');
+});
+
+test('long histories and oversized text blocks retain the rest of the chat', () => {
+  const bigText = 'a'.repeat(500001);
+  const markdown = value => ({ kind: 'markdownContent', content: { value } });
+  const saved = projectSavedSession({ sessionId: 'long-fixture', requests: [
+    { requestId: 'large', message: { text: bigText }, response: [
+      { kind: 'toolInvocationSerialized', toolCallId: 'tool', isComplete: true, resultDetails: { output: bigText } },
+      { kind: 'thinking', value: bigText },
+      markdown(bigText.slice(0, 300000)), markdown(bigText.slice(300000)),
+    ] },
+    ...Array.from({ length: 1001 }, (_, index) => ({
+      requestId: 'turn-' + index, message: { text: 'Prompt ' + index }, response: [markdown('Reply ' + index)],
+    })),
+  ] });
+  assert.equal(savedTurns(saved.events).length, 1002);
+  assert.equal(saved.events.at(-1).text, 'Reply 1000');
+  for (const event of saved.events.slice(0, 4)) {
+    assert.ok(event.text.length <= 500000);
+    assert.match(event.text, /Text shortened during import/);
+  }
+});

@@ -21,7 +21,7 @@ function HistoryText({ text }: { text: string }) {
     if (url.hash && !range) continue;
     parts.push(text.slice(offset, match.index));
     const href = 'vscode-insiders://file' + url.pathname + (range ? ':' + range[1] : '');
-    parts.push(<a key={match.index} href={href} className="underline">{match[1].replace(/\\([\\[\]])/g, '$1')}</a>);
+    parts.push(<a key={match.index} href={href} className="underline">{match[1].replace(/\\([\\[\]<>*_~\x60])/g, '$1')}</a>);
     offset = match.index + match[0].length;
   }
   return <>{parts}{text.slice(offset)}</>;

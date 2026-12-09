@@ -73,7 +73,8 @@ export default function register(bb: BbPluginApi) {
         UNSUPPORTED_ATTACHMENT: 'This chat has an attachment that cannot yet be imported.',
         UNSUPPORTED_EDITS: 'This chat has file changes that cannot be reconstructed safely.',
         DUPLICATE_SESSION: 'A saved session appears in multiple workspace folders; resolve the duplicate before importing.',
-        UNSUPPORTED_HISTORY: 'This chat exceeds an import limit. Check the vscode-sessions plugin log for details.',
+        PROFILE_SIZE_LIMIT: cause instanceof Error ? cause.message : 'The saved profile file exceeds the read limit.',
+        UNSUPPORTED_HISTORY: 'This saved chat uses a history format the importer could not read. Check the vscode-sessions plugin log for details.',
       };
       throw new Error(messages[code] || 'Saved VS Code profile could not be read. Check the vscode-sessions plugin log for details.');
     }
