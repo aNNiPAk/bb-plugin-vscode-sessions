@@ -368,7 +368,7 @@ function Catalog() {
       event.text?.replace(/\s+/gu, ' ').toLowerCase().includes(previewQuery);
     return <li key={event.id ?? index} data-search-match={matches || undefined}
       className={event.toolId ? "py-1 text-sm" : "rounded-lg border p-3 whitespace-pre-wrap break-words" + (matches ? " ring-2 ring-primary" : "")}>
-          {!event.toolId && <strong className="mb-1 block text-sm">{event.kind === 'user_message_chunk' ? 'Вы' : event.kind === 'agent_message_chunk' ? 'Ассистент' : event.kind === 'file_change' ? 'Изменения файлов' : 'Инструмент'}</strong>}
+          {!event.toolId && <strong className="mb-1 block text-sm">{event.kind === 'user_message_chunk' ? 'Вы' : event.kind === 'agent_message_chunk' ? 'Ассистент' : event.kind === 'reasoning_chunk' ? 'Рассуждения' : event.kind === 'progress_chunk' ? 'Ход работы' : event.kind === 'file_change' ? 'Изменения файлов' : 'Инструмент'}</strong>}
           {event.toolId && <details>
             <summary>{[event.title || event.toolId, event.status].filter(Boolean).join(' · ')}</summary>
             <div>{event.text || 'Результат инструмента не сохранён.'}</div>

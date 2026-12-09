@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { turnDeltas } from '../native-history.ts';
+import { savedTurns, turnDeltas } from '../native-history.ts';
+import { projectSavedSession } from '../lib/vscode-profile-reader.mjs';
 
 test('only the final saved text block appears as an assistant message', () => {
   const turn = {
@@ -10,16 +11,41 @@ test('only the final saved text block appears as an assistant message', () => {
       { kind: 'agent_message_chunk', text: 'I will inspect the file.' },
       { kind: 'tool_call', title: 'Search', toolId: 'search' },
       { kind: 'agent_message_chunk', text: 'I found the affected function.' },
-      { kind: 'tool_call_update', toolId: 'search', status: 'completed' },
+      { kind: 'tool_call', title: 'Edit', toolId: 'edit', status: 'completed' },
       { kind: 'agent_message_chunk', text: 'The issue is fixed.\n\nThe test passes.' },
       { kind: 'file_change', changes: [{ path: 'example.ts', kind: 'update', diff: 'example diff' }] },
     ],
   };
   const items = turnDeltas(turn).filter(delta => delta.kind === 'item.close').map(delta => delta.item);
-  assert.deepEqual(items.map(item => item.type), ['reasoning', 'tool', 'reasoning', 'agentMessage', 'fileChange']);
+  assert.deepEqual(items.map(item => item.type), ['reasoning', 'tool', 'reasoning', 'tool', 'agentMessage', 'fileChange']);
   assert.deepEqual(items[0].summary, ['I will inspect the file.']);
-  assert.equal(items[3].text, 'The issue is fixed.\n\nThe test passes.');
-  assert.equal(items[4].changes[0].diff, 'example diff');
+  assert.equal(items[4].text, 'The issue is fixed.\n\nThe test passes.');
+  assert.equal(items[5].changes[0].diff, 'example diff');
+});
+
+test('saved thinking and progress survive profile projection and BB import', () => {
+  const markdown = value => ({ kind: 'markdownContent', content: { value } });
+  const saved = projectSavedSession({ sessionId: 'thinking-fixture', requests: [{
+    requestId: 'request', message: { text: 'Explain the result' }, response: [
+      { kind: 'thinking', value: ['Inspect ', 'the state.'] },
+      { kind: 'progressMessage', content: { value: 'Checking the file.' } },
+      { kind: 'toolInvocationSerialized', toolCallId: 'read', toolId: 'Read',
+        isComplete: true, resultDetails: { output: 'The file was found.' } },
+      markdown('First paragraph.'),
+      { kind: 'thinking', value: 'Check the conclusion.' },
+      markdown('Second paragraph.'),
+    ],
+  }] });
+  assert.deepEqual(saved.events.map(event => event.kind), [
+    'user_message_chunk', 'reasoning_chunk', 'progress_chunk', 'tool_call',
+    'agent_message_chunk', 'reasoning_chunk', 'agent_message_chunk',
+  ]);
+  const items = turnDeltas(savedTurns(saved.events)[0]).filter(delta => delta.kind === 'item.close').map(delta => delta.item);
+  assert.deepEqual(items.filter(item => item.type === 'reasoning').flatMap(item => item.summary),
+    ['Inspect the state.', 'Checking the file.', 'Check the conclusion.']);
+  assert.equal(items.find(item => item.type === 'tool').result, 'The file was found.');
+  assert.deepEqual(items.filter(item => item.type === 'agentMessage').map(item => item.text),
+    ['First paragraph.\n\nSecond paragraph.']);
 });
 
 test('a single reply stays visible and a tool-only turn has no synthetic reply', () => {

@@ -24,28 +24,36 @@ export function savedTurns(events: SessionEvent[]) {
 
 function items(turn: SavedTurn) {
   const result = [];
-  // The profile reader joins adjacent text chunks. When tools interrupt the
-  // text, the last nonempty block is the best available final-answer boundary.
-  const finalAnswer = turn.events.findLastIndex(event => event.kind === 'agent_message_chunk' && event.text?.trim());
-  const tools = new Map<string, { tool: string; status: string | null }>();
-  for (const event of turn.events) {
+  const lastText = turn.events.findLastIndex(event => event.kind === 'agent_message_chunk' && event.text?.trim());
+  const tools = new Map<string, { tool: string; status: string | null; output?: string }>();
+  const finalText = [];
+  let lastTool = -1;
+  for (const [index, event] of turn.events.entries()) {
     if ((event.kind === 'tool_call' || event.kind === 'tool_call_update') && event.toolId) {
       const previous = tools.get(event.toolId);
-      tools.set(event.toolId, { tool: event.title || previous?.tool || 'VS Code tool', status: event.status ?? previous?.status ?? null });
+      if (!previous && index < lastText) lastTool = index;
+      tools.set(event.toolId, { tool: event.title || previous?.tool || 'VS Code tool',
+        status: event.status ?? previous?.status ?? null, output: event.text ?? previous?.output });
     }
   }
   const emitted = new Set<string>();
   for (const [index, event] of turn.events.entries()) {
     const id = 'vs-item-' + hash(turn.id + ':' + index);
     if (event.kind === 'agent_message_chunk' && event.text?.trim()) {
-      if (index === finalAnswer) result.push({ type: 'agentMessage' as const, id, text: event.text });
-      else result.push({ type: 'reasoning' as const, id, summary: [event.text], content: [] });
+      if (index < lastTool) result.push({ type: 'reasoning' as const, id, summary: [event.text], content: [] });
+      else {
+        finalText.push(event.text);
+        if (index === lastText) result.push({ type: 'agentMessage' as const, id, text: finalText.join('\n\n') });
+      }
+    } else if ((event.kind === 'reasoning_chunk' || event.kind === 'progress_chunk') && event.text?.trim()) {
+      result.push({ type: 'reasoning' as const, id, summary: [event.text], content: [] });
     } else if (event.kind === 'file_change' && event.changes?.length) {
       result.push({ type: 'fileChange' as const, id, changes: event.changes });
     } else if (event.toolId && tools.has(event.toolId) && !emitted.has(event.toolId)) {
       emitted.add(event.toolId);
       const tool = tools.get(event.toolId)!;
-      result.push({ type: 'tool' as const, id, tool: tool.tool, ...(tool.status ? { result: tool.status } : {}) });
+      const output = tool.output ?? tool.status;
+      result.push({ type: 'tool' as const, id, tool: tool.tool, ...(output ? { result: output } : {}) });
     }
   }
   return result;

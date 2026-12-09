@@ -39,7 +39,7 @@ Chats imported before 0.2.8 keep their original provider. Import the original se
 
 Starting with 0.2.9, imported and synchronized VS Code prompts appear as user messages. Existing history is preserved, including prompts already stored with a System Message label.
 
-Starting with 0.2.10, the last saved text block of each imported turn appears as its answer. Earlier notes, tool calls and file changes remain in the expandable turn details. This applies when a turn is first recorded in BB.
+The imported answer groups the text following the last tool call that precedes the answer. Starting with 0.2.11, saved reasoning, progress updates and available tool output are included in the expandable turn details alongside earlier notes, tools and file changes. This applies when a turn is first recorded in BB.
 
 Open a chat preview and use **Скопировать ссылку** to copy a link for VS Code Insiders or Code - OSS. An imported chat also has a BB link for the current BB server. Opening the original requires Local ACP in the corresponding editor and the profile and workspace that hold the chat.
 
