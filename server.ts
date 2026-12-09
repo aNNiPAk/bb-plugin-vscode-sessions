@@ -3,6 +3,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { dirname, isAbsolute, join, win32 } from 'node:path';
 import { hostname } from 'node:os';
 import { type BbPluginApi, type PluginServerBridgeHost } from '@get-bb/plugin-sdk';
+import { z } from 'zod';
 import { contract } from './contract.js';
 import { profileErrorCode, readProfileOperation } from './profile-service.mjs';
 import { hash, historyArchive, modelId, providerId, savedTurns, turnDeltas, type SavedTurn } from './native-history.js';
@@ -241,6 +242,7 @@ export default function register(bb: BbPluginApi) {
     displayName: 'VS Code Local Sessions',
     experimental_placement: 'server',
     completedTurnDisplay: 'collapse',
+    extensionKinds: { notification: { item: z.object({ text: z.string().max(500000), severity: z.enum(['info', 'warning', 'error']) }) } },
     capabilities: {
       supportsServiceTier: false, supportsNativeUserQuestion: false, fork: 'none',
       supportsManualCompaction: false, supportsThreadArchive: false, supportsThreadRename: false,

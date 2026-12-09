@@ -47,6 +47,9 @@ function items(turn: SavedTurn) {
       }
     } else if ((event.kind === 'reasoning_chunk' || event.kind === 'progress_chunk') && event.text?.trim()) {
       result.push({ type: 'reasoning' as const, id, summary: [event.text], content: [] });
+    } else if (event.kind === 'notification' && event.text?.trim()) {
+      result.push({ type: 'extension' as const, id, kind: 'vscode-sessions/notification' as const,
+        payload: { text: event.text, severity: event.severity ?? 'info' } });
     } else if (event.kind === 'file_change' && event.changes?.length) {
       result.push({ type: 'fileChange' as const, id, changes: event.changes });
     } else if (event.toolId && tools.has(event.toolId) && !emitted.has(event.toolId)) {
@@ -64,7 +67,15 @@ export function turnDeltas(turn: SavedTurn, clientRequestId?: Extract<Delta, { k
   if (clientRequestId) deltas.push({ kind: 'input.accepted', clientRequestId });
   else if (turn.text) deltas.push({ kind: 'input.provider', text: turn.text });
   for (const { id, ...item } of items(turn)) {
-    deltas.push({ kind: 'item.close', key: { providerItemId: id }, status: 'completed', item });
+    if (item.type === 'extension') {
+      const { severity, text } = item.payload;
+      const label = severity === 'error' ? 'VS Code error' : severity === 'warning' ? 'VS Code warning' : 'VS Code notification';
+      deltas.push({ kind: 'item.close', key: { providerItemId: id }, status: 'completed', item,
+        presentation: { label: { pending: label, completed: label },
+          icon: { glyph: severity === 'info' ? 'Info' : 'TriangleAlert' }, detail: text.slice(0, 280) } });
+    } else {
+      deltas.push({ kind: 'item.close', key: { providerItemId: id }, status: 'completed', item });
+    }
   }
   deltas.push({ kind: 'turn.boundary', providerCheckpointId: turn.id, status: 'completed' });
   return deltas;

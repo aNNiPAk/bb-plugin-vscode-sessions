@@ -17,7 +17,8 @@ const session = z.object({
 });
 export type Session = z.infer<typeof session>;
 const events = z.array(z.object({
-  kind: z.enum(['user_message_chunk', 'agent_message_chunk', 'reasoning_chunk', 'progress_chunk', 'tool_call', 'tool_call_update', 'file_change']),
+  kind: z.enum(['user_message_chunk', 'agent_message_chunk', 'reasoning_chunk', 'progress_chunk', 'notification', 'tool_call', 'tool_call_update', 'file_change']),
+  severity: z.enum(['info', 'warning', 'error']).optional(),
   text: z.string().optional(),
   toolId: z.string().optional(),
   title: z.string().nullable().optional(),

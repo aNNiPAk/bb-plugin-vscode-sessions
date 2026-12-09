@@ -116,3 +116,22 @@ test('long histories and oversized text blocks retain the rest of the chat', () 
     assert.match(event.text, /Text shortened during import/);
   }
 });
+
+test('saved VS Code notifications become timeline cards without changing the answer', () => {
+  const saved = projectSavedSession({ sessionId: 'notification-fixture', requests: [{
+    requestId: 'request', message: { text: 'Show the status' }, response: [
+      { kind: 'markdownContent', content: { value: 'The result is ready.' } },
+      { kind: 'systemNotification', content: { value: 'Workspace updated.\n\nFull details.' } },
+      { kind: 'info', content: { value: 'Used the selected model.' } },
+      { kind: 'warning', content: { value: 'Partial result.' } },
+      { kind: 'warning', isError: true, content: { value: 'A resource could not load.' }, mute: { commandId: 'unused' } },
+    ],
+  }] });
+  const items = turnDeltas(savedTurns(saved.events)[0]).filter(delta => delta.kind === 'item.close');
+  assert.equal(items[0].item.text, 'The result is ready.');
+  assert.deepEqual(items.slice(1).map(delta => delta.item.payload.severity), ['info', 'info', 'warning', 'error']);
+  assert.ok(items.slice(1).every(delta => delta.item.kind === 'vscode-sessions/notification'));
+  assert.equal(items[1].item.payload.text, 'Workspace updated.\n\nFull details.');
+  assert.equal(items.at(-1).presentation.label.completed, 'VS Code error');
+  assert.doesNotMatch(JSON.stringify(items), /unused/);
+});

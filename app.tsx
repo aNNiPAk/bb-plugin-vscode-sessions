@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import { definePluginApp, useBbNavigate, useRpc } from '@get-bb/plugin-sdk/app';
+import type { PluginTimelineRendererProps } from '@get-bb/plugin-sdk';
 import type { contract, Session, SessionEvent } from './contract.js';
 
 const button = 'rounded-md border px-3 py-1.5 disabled:opacity-50';
@@ -368,7 +369,7 @@ function Catalog() {
       event.text?.replace(/\s+/gu, ' ').toLowerCase().includes(previewQuery);
     return <li key={event.id ?? index} data-search-match={matches || undefined}
       className={event.toolId ? "py-1 text-sm" : "rounded-lg border p-3 whitespace-pre-wrap break-words" + (matches ? " ring-2 ring-primary" : "")}>
-          {!event.toolId && <strong className="mb-1 block text-sm">{event.kind === 'user_message_chunk' ? 'Вы' : event.kind === 'agent_message_chunk' ? 'Ассистент' : event.kind === 'reasoning_chunk' ? 'Рассуждения' : event.kind === 'progress_chunk' ? 'Ход работы' : event.kind === 'file_change' ? 'Изменения файлов' : 'Инструмент'}</strong>}
+          {!event.toolId && <strong className="mb-1 block text-sm">{event.kind === 'user_message_chunk' ? 'Вы' : event.kind === 'agent_message_chunk' ? 'Ассистент' : event.kind === 'reasoning_chunk' ? 'Рассуждения' : event.kind === 'progress_chunk' ? 'Ход работы' : event.kind === 'file_change' ? 'Изменения файлов' : event.kind === 'notification' ? notificationLabel(event.severity) : 'Инструмент'}</strong>}
           {event.toolId && <details>
             <summary>{[event.title || event.toolId, event.status].filter(Boolean).join(' · ')}</summary>
             <div>{event.text || 'Результат инструмента не сохранён.'}</div>
@@ -648,7 +649,17 @@ function CatalogLink() {
   return <button className={button} onClick={() => navigate.toPluginPanel('import')}>Открыть каталог чатов</button>;
 }
 
+function notificationLabel(severity: unknown) {
+  return severity === 'error' ? 'Ошибка VS Code' : severity === 'warning' ? 'Предупреждение VS Code' : 'Уведомление VS Code';
+}
+
+function NotificationDetails({ payload, Original }: PluginTimelineRendererProps) {
+  if (!payload || typeof payload !== 'object' || Array.isArray(payload) || typeof payload.text !== 'string') return <Original />;
+  return <div className="whitespace-pre-wrap break-words"><HistoryText text={payload.text} /></div>;
+}
+
 export default definePluginApp(app => {
+  app.slots.experimental_timelineRenderer({ kind: 'vscode-sessions/notification', component: NotificationDetails });
   app.slots.navPanel({ id: 'catalog', title: 'Чаты VS Code', icon: 'Clock', path: 'import', component: Catalog });
   app.slots.settingsSection({ id: 'vscode-sessions', component: CatalogLink });
 });
