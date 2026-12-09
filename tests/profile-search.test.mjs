@@ -23,7 +23,10 @@ test('search finds saved messages and file links without requiring an importable
     ])],
   }));
   await writeFile(path.join(empty, 'no-folder.json'), JSON.stringify({
-    sessionId: 'no-folder', requests: [request('Чат без папки', [{ value: 'Результат проверки' }])],
+    sessionId: 'no-folder', requests: [{
+      ...request('Чат без папки', [{ value: 'Результат проверки' }]),
+      variableData: { variables: [{ kind: 'image', value: 'fixture-only' }] },
+    }],
   }));
   await writeFile(path.join(saved, 'broken.json'), '{');
   const search = query => readProfileOperation(profile, { operation: 'search', query });
@@ -49,6 +52,7 @@ test('search finds saved messages and file links without requiring an importable
   assert.deepEqual(await readProfileOperation(profile, { operation: 'validateAssignment', sessionIds: [sessionId] }), { ok: true });
   const snapshot = await readProfileOperation(profile, { operation: 'importSnapshot', sessionId, destination });
   assert.equal(snapshot.cwd, destination);
+  assert.equal(snapshot.events[0].text, 'Чат без папки\n\n[Unsupported VS Code attachments omitted: 1]');
   assert.deepEqual(snapshot.events, history.events);
   const projectSessionId = (await search('config.ts')).matches[0].session.sessionId;
   await assert.rejects(readProfileOperation(profile, { operation: 'validateAssignment', sessionIds: [projectSessionId] }), /has a saved folder/);

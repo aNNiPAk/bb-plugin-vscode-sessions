@@ -61,6 +61,7 @@ function Catalog() {
   const [placement, setPlacement] = useState<{ completed: number; errors: string[] }>();
   const [bindings, setBindings] = useState(new Map<string, Binding>());
   const [bindingsReady, setBindingsReady] = useState(false);
+  const [bindingsMessage, setBindingsMessage] = useState('');
   const [selected, setSelected] = useState<Session>();
   const [events, setEvents] = useState<SessionEvent[]>([]);
   const [pendingReply, setPendingReply] = useState(false);
@@ -306,9 +307,16 @@ function Catalog() {
     setCatalogProblems(problems);
     setLoaded(true);
     setCatalogUpdatedAt(new Date().toISOString());
-    const response = await fetch('/api/v1/vscode-session-bindings');
-    if (response.ok) {
-      const rows: Binding[] = (await response.json()).bindings;
+    setBindingsReady(false);
+    setBindingsMessage('');
+    const response = await fetch('/api/v1/vscode-session-bindings').catch(() => undefined);
+    if (response?.ok) {
+      const body = await response.json().catch(() => null);
+      if (!Array.isArray(body?.bindings)) {
+        setBindingsMessage('BB вернул список привязок в неизвестном формате.');
+        return;
+      }
+      const rows: Binding[] = body.bindings;
       const next = new Map<string, Binding>();
       for (const row of rows) {
         if (!row.cwd || !row.sessionId) continue;
@@ -317,7 +325,12 @@ function Catalog() {
       }
       setBindings(next);
       setBindingsReady(true);
-    } else setBindingsReady(false);
+    } else if (response?.status === 404) {
+      setBindingsMessage('BB не нашёл API привязок (HTTP 404). Проверьте патч импорта для запущенной версии BB.');
+    } else {
+      setBindingsMessage(response ? 'BB не вернул список привязок (HTTP ' + response.status + ').' :
+        'Сервер BB недоступен. Проверьте подключение и обновите каталог.');
+    }
   }
   const importGroup = (group: Session[], retryOnly = false) => run(async () => {
     if (!bindingsReady) throw new Error('Обновите каталог после запуска BB с поддержкой привязок. Это позволит пропустить удалённые чаты.');
@@ -442,7 +455,7 @@ function Catalog() {
         </ul>
       </>}
     </details>
-    {loaded && !busy && !bindingsReady && <p role="status" className="text-sm text-muted-foreground">Состояние импорта неизвестно. BB не вернул список связанных чатов.</p>}
+    {loaded && !busy && !bindingsReady && <p role="status" className="text-sm text-muted-foreground">{bindingsMessage}</p>}
     {importResult && <div className="space-y-2 rounded-md border p-3">
       <p role="status">Обработано {importResult.done} из {importResult.total} · Импортировано: {importResult.imported} · Уже в BB: {importResult.existing} · Пропущено: {importResult.skipped} · Ошибок: {importResult.failures.length}</p>
       {importResult.done < importResult.total && <progress className="w-full" aria-label="Ход импорта" value={importResult.done} max={importResult.total} />}
