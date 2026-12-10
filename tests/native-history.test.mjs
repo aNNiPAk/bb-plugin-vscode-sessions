@@ -3,6 +3,21 @@ import test from 'node:test';
 import { savedTurns, turnDeltas } from '../native-history.ts';
 import { projectSavedSession } from '../lib/vscode-profile-reader.mjs';
 
+test('unsupported saved file creation does not prevent reading the chat or later edits', () => {
+  const uri = { scheme: 'file', path: '/R:/project/report.txt' };
+  const data = { sessionId: 'file-creation-fixture', requests: ['first', 'second'].map(requestId => ({
+    requestId, message: { text: requestId }, response: [{ kind: 'markdownContent', content: { value: 'Reply ' + requestId } }],
+  })) };
+  const timeline = { fileBaselines: [], operations: [
+    { type: 'create', requestId: 'first', epoch: 1, uri, initialContent: '', notebookViewType: 'jupyter-notebook' },
+    { type: 'create', requestId: 'second', epoch: 2, uri, initialContent: 'Saved text' },
+  ] };
+  const { events } = projectSavedSession(data, timeline);
+  assert.deepEqual(events.filter(event => event.kind === 'agent_message_chunk').map(event => event.text), ['Reply first', 'Reply second']);
+  assert.equal(events.filter(event => event.title === 'File changes not imported').length, 1);
+  assert.match(events.find(event => event.kind === 'file_change').changes[0].diff, /\+Saved text/);
+});
+
 test('only the final saved text block appears as an assistant message', () => {
   const turn = {
     id: 'imported-turn',
